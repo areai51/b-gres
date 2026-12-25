@@ -1,0 +1,58 @@
+namespace bgres
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let shared = std.sync.Shared.new_mutex<bgres.app.Mailbox>(bgres.app.Mailbox {})
+        let status: u8 = 0
+        scope {
+            let task = fork { bgres.app.worker(shared.share()) }
+            let window = ui.Window.open(1280.0, 800.0, "b-gres", .Dark, .Standard)
+            let scene = ui.Scene.open<bgres.app.Msg>(512, 1280.0, 800.0)
+            let state = bgres.app.State {}
+            let handle = window.host_handle()
+            if !window.is_open() { status = 2 } else {
+            window.run_with(mut scene, mut state, 16, bgres.app.draw,
+                |mut s, move msg, move cmds| {
+                    let was_running = s.running
+                    if msg is .SqlEditor(event) {
+                        if event is .Focus { focused } { s.editor_focused = focused }
+                        let is_cut = if event is .Key { key, mods, .. } { ui.edit_key(key, mods) is .Cut } else { false }
+                        let before: Option<bgres.app.Editor> = if is_cut { .Some(s.editor.clone()) } else { .None }
+                        let out = s.editor.update(event.clone())
+                        msg = .Noop
+                        match move out {
+                            .Copy(value) => { if !ui.engine.host_clipboard_write(handle, value) { if before is .Some(old) { s.editor = old.clone() } } }
+                            .Paste => { if ui.engine.host_clipboard_read(handle) is .Some(value) { s.editor.insert(value) } }
+                            .Submit => msg = .Run
+                            .None => {}
+                        }
+                    }
+                    let is_tick = msg is .Tick
+                    if msg is .PasswordPaste {
+                        if ui.engine.host_clipboard_read(handle) is .Some(value) { let _ = bgres.app.update(mut s, .PasswordAppend(value.clone())) }
+                    }
+                    if is_tick {
+                        let received = std.sync.Shared.with_mutex<bgres.app.Mailbox, Option<bgres.app.Answer>>(shared, |mut m| std.mem.replace(mut m.answer, .None))
+                        if received is .Some(a) { let _ = bgres.app.update(mut s, .Response { generation: a.generation, response: a.response.clone() }) }
+                    } else {
+                        let was_gen = s.generation
+                        let request = bgres.app.update(mut s, move msg)
+                        if s.generation != was_gen {
+                            std.sync.Shared.with_mutex<bgres.app.Mailbox, ()>(shared, |mut m| { m.generation = s.generation; m.job = .None; m.answer = .None })
+                        }
+                        if request is .Some(req) {
+                            std.sync.Shared.with_mutex<bgres.app.Mailbox, ()>(shared, |mut m| { m.job = .Some(bgres.app.Job { generation: s.generation, request: req.clone() }) })
+                        }
+                    }
+                    if s.running && (is_tick || !was_running) { cmds.after(std.time.millis(30), .Tick) }
+                    move cmds
+                })
+            }
+            window.close()
+            std.sync.Shared.with_mutex<bgres.app.Mailbox, ()>(shared, |mut m| { m.shutdown = true; m.generation += 1 })
+            std.tasks.Task.cancel(move task)
+        }
+        std.sync.Shared.release_mutex<bgres.app.Mailbox>(move shared)
+        status
+    }
+}

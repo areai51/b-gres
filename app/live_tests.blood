@@ -1,0 +1,14 @@
+namespace bgres.app
+
+test "live database connects and executes a script" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("BGRES_LIVE") ?? "") != "1" { return }
+        let target = bgres.db.Target { host: "127.0.0.1", port: 54329, user: "bgres", password: "bgres", database: "shop" }
+        let c = bgres.db.open(target)?
+        let result = try bgres.db.run_sql(mut c, "select 1 as value; select 2 as value", 1000)
+        pg.Conn.close(move c)
+        let grids = result?
+        assert grids.len() == 2
+        assert grids[1].rows[0][0] == .Some("2")
+    }
+}

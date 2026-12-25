@@ -1,0 +1,374 @@
+/// Live tests for bgres.db against the dev database on 127.0.0.1:54329.
+/// Enable with BGRES_LIVE=1 (after `sh dev/db.sh up`). Otherwise every test returns early.
+namespace bgres.db
+
+priv fn dev_target() -> Target {
+    Target { host: "localhost", port: 54_329u16, user: "bgres", password: "bgres", database: "shop" }
+}
+
+priv fn live_on() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("BGRES_LIVE") ?? "") == "1"
+}
+
+priv fn find_table(tables: [TableRef], schema: str, name: str) -> Option<u64> {
+    for i in 0u64..tables.len() {
+        if tables[i].schema == schema && tables[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_column(cols: [Column], name: str) -> Option<u64> {
+    for i in 0u64..cols.len() {
+        if cols[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "live: open connects and runs a query" {
+    provide { std.sys.Host } {
+        if !live_on() { return }
+        let c: pg.Conn = open(dev_target())?
+        defer c.close()
+        let grids: Vec<Grid> = run_sql(mut c, "SELECT 1 AS one", 10u64)?
+        assert grids.len() == 1u64
+        assert grids[0u64].columns[0u64] == "one"
+        assert grids[0u64].rows[0u64][0u64] == .Some("1")
+    }
+}
+
+test "live: wrong password fails with SQLSTATE 28P01 and never echoes the password" {
+    provide { std.sys.Host } {
+        if !live_on() { return }
+        let secret: str = "definitely-not-the-password"
+        let bad: Target = Target { host: "localhost", port: 54_329u16, user: "bgres", password: secret.clone(), database: "shop" }
+        let res: Result<(), DbError> = try {
+            let c: pg.Conn = open(bad)?
+            c.close()
+            .Ok(())
+        } catch { e => .Err(e) }
+        match move res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.code == "28P01"
+                assert e.message.len() > 0u64
+                assert !e.message.contains(secret)
+                assert !e.detail.contains(secret)
+                assert !e.hint.contains(secret)
+            }
+        }
+    }
+}
+
+test "live: list_tables returns user tables and views sorted by schema then name" {
+    provide { std.sys.Host } {
+        if !live_on() { return }
+        let c: pg.Conn = open(dev_target())?
+        defer c.close()
+        let tables: Vec<TableRef> = list_tables(mut c)?
+        assert tables.len() >= 7u64
+
+        for i in 0u64..tables.len() {
+            let sch: str = tables[i].schema.clone()
+            let nm: str = tables[i].name.clone()
+            assert sch != "pg_catalog"
+            assert sch != "information_schema"
+            assert !sch.starts_with("pg_")
+            assert tables[i].est_rows >= 0i64
+            if i > 0u64 {
+                let psch: str = tables[i - 1u64].schema.clone()
+                let pnm: str = tables[i - 1u64].name.clone()
+                assert psch < sch || (psch == sch && pnm <= nm)
+            }
+        }
+
+        let oi: u64 = find_table(tables, "public", "orders") ?? 9999u64
+        assert oi < tables.len()
+        assert tables[oi].is_view == false
+        assert tables[oi].est_rows >= 500i64
+
+        let vi: u64 = find_table(tables, "public", "order_totals") ?? 9999u64
+        assert vi < tables.len()
+        assert tables[vi].is_view
+
+        let wi: u64 = find_table(tables, "public", "Weird \"Name") ?? 9999u64
+        assert wi < tables.len()
+        assert tables[wi].is_view == false
+
+        let ai: u64 = find_table(tables, "analytics", "daily_sales") ?? 9999u64
+        assert ai < tables.len()
+        assert tables[ai].is_view == false
+        assert ai < oi
+    }
+}
+
+test "live: list_columns reports names, types, nullability, and primary keys" {
+    provide { std.sys.Host } {
+        if !live_on() { return }
+        let c: pg.Conn = open(dev_target())?
+        defer c.close()
+        let tables: Vec<TableRef> = list_tables(mut c)?
+
+        let oi: u64 = find_table(tables, "public", "orders") ?? 9999u64
+        assert oi < tables.len()
+        let order_cols: Vec<Column> = list_columns(mut c, tables[oi])?
+        assert order_cols.len() == 7u64
+        assert order_cols[0u64].name == "id"
+        assert order_cols[0u64].type_name == "bigint"
+        assert order_cols[0u64].nullable == false
+        assert order_cols[0u64].primary_key == true
+
+        let note_i: u64 = find_column(order_cols, "note") ?? 9999u64
+        assert note_i < order_cols.len()
+        assert order_cols[note_i].nullable
+        assert order_cols[note_i].primary_key == false
+        assert order_cols[note_i].type_name == "text"
+
+        let pi: u64 = find_table(tables, "public", "products") ?? 9999u64
+        assert pi < tables.len()
+        let product_cols: Vec<Column> = list_columns(mut c, tables[pi])?
+        let attr_i: u64 = find_column(product_cols, "attributes") ?? 9999u64
+        assert attr_i < product_cols.len()
+        assert product_cols[attr_i].type_name == "jsonb"
+        assert product_cols[attr_i].nullable
+
+        let ii: u64 = find_table(tables, "public", "order_items") ?? 9999u64
+        assert ii < tables.len()
+        let item_cols: Vec<Column> = list_columns(mut c, tables[ii])?
+        assert item_cols.len() == 4u64
+        let o_id: u64 = find_column(item_cols, "order_id") ?? 9999u64
+        let p_id: u64 = find_column(item_cols, "product_id") ?? 9999u64
+        assert o_id < item_cols.len() && p_id < item_cols.len()
+        assert item_cols[o_id].primary_key && item_cols[p_id].primary_key
+        assert item_cols[o_id].nullable == false
+    }
+}
+
+test "live: page orders by column and pages without overlap" {
+    provide { std.sys.Host } {
+        if !live_on() { return }
+        let c: pg.Conn = open(dev_target())?
+        defer c.close()
+        let tables: Vec<TableRef> = list_tables(mut c)?
+        let oi: u64 = find_table(tables, "public", "orders") ?? 9999u64
+        assert oi < tables.len()
+        let orders: TableRef = tables[oi].clone()
+
+        let p1: Grid = page(mut c, orders, .Some("id"), false, 0u64, 10u64)?
+        assert p1.rows.len() == 10u64
+        assert p1.truncated
+        assert p1.columns[0u64] == "id"
+        assert p1.rows[0u64][0u64] == .Some("1")
+        assert p1.rows[9u64][0u64] == .Some("10")
+
+        let p2: Grid = page(mut c, orders, .Some("id"), false, 10u64, 10u64)?
+        assert p2.rows.len() == 10u64
+        assert p2.truncated
+        assert p2.rows[0u64][0u64] == .Some("11")
+
+        let pd: Grid = page(mut c, orders, .Some("id"), true, 0u64, 5u64)?
+        assert pd.rows.len() == 5u64
+        assert pd.truncated
+        assert pd.rows[0u64][0u64] == .Some("600")
+        assert pd.rows[4u64][0u64] == .Some("596")
+
+        let last: Grid = page(mut c, orders, .Some("id"), false, 590u64, 10u64)?
+        assert last.rows.len() == 10u64
+        assert last.truncated == false
+        assert last.rows[9u64][0u64] == .Some("600")
+
+        let past: Grid = page(mut c, orders, .Some("id"), false, 5000u64, 10u64)?
+        assert past.rows.len() == 0u64
+        assert past.truncated == false
+
+        let anyp: Grid = page(mut c, orders, .None, false, 0u64, 3u64)?
+        assert anyp.rows.len() == 3u64
+        assert anyp.truncated
+
+        let ci: u64 = find_table(tables, "public", "customers") ?? 9999u64
+        assert ci < tables.len()
+        let customers: TableRef = tables[ci].clone()
+        let by_email: Grid = page(mut c, customers, .Some("email"), false, 0u64, 3u64)?
+        assert by_email.rows.len() == 3u64
+        assert by_email.columns.contains("email")
+    }
+}
+
+test "live: NULL cells are None and a view can be paged" {
+    provide { std.sys.Host } {
+        if !live_on() { return }
+        let c: pg.Conn = open(dev_target())?
+        defer c.close()
+
+        let nulls: Vec<Grid> = run_sql(mut c, "SELECT note FROM public.orders WHERE note IS NULL ORDER BY id LIMIT 1", 10u64)?
+        assert nulls.len() == 1u64
+        assert nulls[0u64].rows.len() == 1u64
+        assert nulls[0u64].rows[0u64][0u64].is_none()
+
+        let tables: Vec<TableRef> = list_tables(mut c)?
+        let vi: u64 = find_table(tables, "public", "order_totals") ?? 9999u64
+        assert vi < tables.len()
+        assert tables[vi].is_view
+        let view: TableRef = tables[vi].clone()
+        let view_cols: Vec<Column> = list_columns(mut c, view)?
+        assert view_cols.len() == 7u64
+        let vp: Grid = page(mut c, view, .Some("order_id"), false, 0u64, 5u64)?
+        assert vp.rows.len() == 5u64
+        assert vp.truncated
+        assert vp.columns.contains("customer_name")
+        assert vp.rows[0u64][0u64] == .Some("1")
+        assert vp.rows[0u64][1u64].is_some()
+        let null_row: u64 = 0u64
+        for i in 0u64..vp.columns.len() {
+            if vp.columns[i] == "shipped_at" {
+                null_row = i
+            }
+        }
+        assert vp.rows[0u64][null_row].is_none()
+    }
+}
+
+test "live: weird table name works for columns and paging" {
+    provide { std.sys.Host } {
+        if !live_on() { return }
+        let c: pg.Conn = open(dev_target())?
+        defer c.close()
+        let tables: Vec<TableRef> = list_tables(mut c)?
+        let wi: u64 = find_table(tables, "public", "Weird \"Name") ?? 9999u64
+        assert wi < tables.len()
+        let weird: TableRef = tables[wi].clone()
+
+        let cols: Vec<Column> = list_columns(mut c, weird)?
+        assert cols.len() == 4u64
+        assert cols[0u64].name == "id"
+        assert cols[1u64].name == "Odd Column"
+        assert cols[0u64].primary_key
+        assert cols[1u64].nullable
+
+        let g: Grid = page(mut c, weird, .Some("value"), true, 0u64, 2u64)?
+        assert g.rows.len() == 2u64
+        assert g.truncated
+        assert g.rows[0u64][0u64] == .Some("5")
+        assert g.rows[0u64][1u64].is_none()
+        assert g.rows[0u64][2u64] == .Some("50")
+        assert g.rows[1u64][0u64] == .Some("4")
+        assert g.rows[1u64][1u64] == .Some("gamma")
+    }
+}
+
+test "live: run_sql returns one grid per statement and caps rows" {
+    provide { std.sys.Host } {
+        if !live_on() { return }
+        let c: pg.Conn = open(dev_target())?
+        defer c.close()
+
+        let grids: Vec<Grid> = run_sql(mut c, "SELECT id FROM public.orders ORDER BY id LIMIT 3; SELECT count(*) AS n FROM public.orders; SELECT 7 AS v", 10u64)?
+        assert grids.len() == 3u64
+        assert grids[0u64].rows.len() == 3u64
+        assert grids[0u64].truncated == false
+        assert grids[0u64].tag.starts_with("SELECT")
+        assert grids[0u64].rows[2u64][0u64] == .Some("3")
+        assert grids[1u64].columns[0u64] == "n"
+        assert grids[1u64].rows[0u64][0u64] == .Some("600")
+        assert grids[2u64].columns[0u64] == "v"
+        assert grids[2u64].rows[0u64][0u64] == .Some("7")
+
+        let capped: Vec<Grid> = run_sql(mut c, "SELECT id FROM public.orders ORDER BY id; SELECT 1 AS one", 2u64)?
+        assert capped.len() == 2u64
+        assert capped[0u64].rows.len() == 2u64
+        assert capped[0u64].truncated
+        assert capped[0u64].rows[0u64][0u64] == .Some("1")
+        assert capped[0u64].rows[1u64][0u64] == .Some("2")
+        assert capped[1u64].truncated == false
+        assert capped[1u64].rows[0u64][0u64] == .Some("1")
+    }
+}
+
+test "live: syntax error maps to DbError and the connection stays usable" {
+    provide { std.sys.Host } {
+        if !live_on() { return }
+        let c: pg.Conn = open(dev_target())?
+        defer c.close()
+
+        let res: Result<Vec<Grid>, DbError> = try { .Ok(run_sql(mut c, "SELEC 1", 10u64)?) } catch { e => .Err(e) }
+        let code: str = match move res {
+            .Ok(_) => "",
+            .Err(e) => e.code.clone(),
+        }
+        assert code == "42601"
+
+        let ok: Vec<Grid> = run_sql(mut c, "SELECT 1 AS ok", 10u64)?
+        assert ok.len() == 1u64
+        assert ok[0u64].rows[0u64][0u64] == .Some("1")
+    }
+}
+
+test "live: non-UTF-8 bytes do not crash the row decoder" {
+    provide { std.sys.Host } {
+        if !live_on() { return }
+        let c: pg.Conn = open(dev_target())?
+        defer c.close()
+        let g: Vec<Grid> = run_sql(mut c, "SET client_encoding TO 'LATIN1'; SELECT chr(233) AS raw", 10u64)?
+        assert g.len() == 2u64
+        assert g[1u64].columns[0u64] == "raw"
+        assert g[1u64].rows.len() == 1u64
+        let cell: Option<str> = g[1u64].rows[0u64][0u64].clone()
+        assert cell == .Some("\u{fffd}")
+    }
+}
+
+test "live: paging by a low-cardinality column returns every order exactly once" {
+    provide { std.sys.Host } {
+        if !live_on() { return }
+        let c: pg.Conn = open(dev_target())?
+        defer c.close()
+        let tables: Vec<TableRef> = list_tables(mut c)?
+        let oi: u64 = find_table(tables, "public", "orders") ?? 9999u64
+        assert oi < tables.len()
+        let orders: TableRef = tables[oi].clone()
+
+        let seen: Set<str> = Set.new()
+        let total: u64 = 0u64
+        let pages: u64 = 0u64
+        let offset: u64 = 0u64
+        let page_size: u64 = 37u64
+        let prev_status: str = ""
+        let prev_id: i64 = 0i64
+        let checked_order: bool = false
+        while true {
+            let g: Grid = page(mut c, orders, .Some("status"), false, offset, page_size)?
+            let status_i: u64 = 2u64
+            for i in 0u64..g.columns.len() {
+                if g.columns[i] == "status" {
+                    status_i = i
+                }
+            }
+            for i in 0u64..g.rows.len() {
+                let id: str = g.rows[i][0u64].clone() ?? ""
+                let status: str = g.rows[i][status_i].clone() ?? ""
+                let id_num: i64 = std.num.parse_i64(id) ?? 0i64
+                if checked_order && status == prev_status {
+                    // Ties on status must be broken by the primary key (id).
+                    assert id_num > prev_id
+                }
+                prev_status = status.clone()
+                prev_id = id_num
+                checked_order = true
+                let fresh: bool = seen.insert(id)
+                assert fresh
+                total += 1u64
+            }
+            pages += 1u64
+            if !g.truncated { break }
+            offset += page_size
+        }
+        assert pages == 17u64
+        assert total == 600u64
+        assert seen.len() == 600u64
+        assert seen.contains("1")
+        assert seen.contains("600")
+    }
+}

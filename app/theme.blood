@@ -1,0 +1,17 @@
+namespace bgres.app.theme
+
+pub fn background() -> ui.Color { ui.Color.from_rgb(0x101115, 1.0) }
+pub fn panel() -> ui.Color { ui.Color.from_rgb(0x17191f, 1.0) }
+pub fn surface() -> ui.Color { ui.Color.from_rgb(0x20232b, 1.0) }
+pub fn border() -> ui.Color { ui.Color.from_rgb(0x30333d, 1.0) }
+pub fn text() -> ui.Color { ui.Color.from_rgb(0xe9eaf0, 1.0) }
+pub fn muted() -> ui.Color { ui.Color.from_rgb(0x969aa8, 1.0) }
+pub fn accent() -> ui.Color { ui.Color.from_rgb(0x6e7bf2, 1.0) }
+pub fn accent_hover() -> ui.Color { ui.Color.from_rgb(0x8390ff, 1.0) }
+pub fn white() -> ui.Color { ui.Color.from_rgb(0xffffff, 1.0) }
+pub fn selected() -> ui.Color { ui.Color.from_rgb(0x303654, 1.0) }
+pub fn error() -> ui.Color { ui.Color.from_rgb(0xf08080, 1.0) }
+pub fn connected() -> ui.Color { ui.Color.from_rgb(0x5ec594, 1.0) }
+pub const SIDEBAR: f32 = 252.0
+pub const ROW: f32 = 32.0
+pub const GAP: f32 = 8.0

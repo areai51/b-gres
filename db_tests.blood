@@ -1,0 +1,280 @@
+/// Offline tests for bgres.db: host rules, target validation, error mapping, row conversion.
+namespace bgres.db
+
+priv fn make_target(host: str) -> Target {
+    Target { host: host.clone(), port: 5432u16, user: "bgres", password: "bgres", database: "shop" }
+}
+
+priv fn target_error(t: Target) -> DbError {
+    let err: Option<DbError> = .None
+    try { check_target(t)? } catch { e => { err = .Some(e) } }
+    err ?? DbError { message: "expected check_target to fail, but it passed", code: "unexpected_success" }
+}
+
+test "host rules: accepts localhost and literal 127.x.x.x" {
+    let accepted: [str] = ["localhost", "127.0.0.1", "127.0.0.2", "127.1.2.3", "127.255.255.254", "127.0.0.0"]
+    for i in 0u64..accepted.len() {
+        check_target(make_target(accepted[i]))?
+        let mapped: str = normalize_host(accepted[i])?
+        if accepted[i] == "localhost" {
+            assert mapped == "127.0.0.1"
+        } else {
+            assert mapped == accepted[i]
+        }
+    }
+}
+
+test "host rules: rejects every non-local host before any network call" {
+    let rejected: [str] = [
+        "localhost.evil.com",
+        "127.0.0.1.evil.com",
+        "10.0.0.1",
+        "",
+        "0.0.0.0",
+        "::1",
+        "[::1]",
+        "127.0.0.256",
+        "127.0.0",
+        "127.0.0.1.5",
+        "127.0.0.01",
+        "127.0.0.1:5432",
+        " 127.0.0.1",
+        "127.0.0.1 ",
+        "127.0.0.1\n",
+        "LOCALHOST",
+        "localhost.",
+        "example.com",
+        "127.0.0.-1",
+        "127.0.0.a",
+        "127.1",
+        "0x7f.0.0.1",
+    ]
+    for i in 0u64..rejected.len() {
+        let err: DbError = target_error(make_target(rejected[i]))
+        assert err.code == "local_only"
+        assert err.message.contains("local")
+    }
+}
+
+test "validation: port must be nonzero, user and database nonempty" {
+    let bad_port: Target = Target { host: "127.0.0.1", port: 0u16, user: "bgres", password: "bgres", database: "shop" }
+    let e1: DbError = target_error(bad_port)
+    assert e1.code == "invalid_target"
+    assert e1.message.contains("port")
+
+    let no_user: Target = Target { host: "127.0.0.1", port: 5432u16, user: "", password: "bgres", database: "shop" }
+    let e2: DbError = target_error(no_user)
+    assert e2.code == "invalid_target"
+    assert e2.message.contains("user")
+
+    let no_db: Target = Target { host: "127.0.0.1", port: 5432u16, user: "bgres", password: "bgres", database: "" }
+    let e3: DbError = target_error(no_db)
+    assert e3.code == "invalid_target"
+    assert e3.message.contains("database")
+
+    let no_host: Target = Target { host: "", port: 5432u16, user: "bgres", password: "bgres", database: "shop" }
+    let e4: DbError = target_error(no_host)
+    assert e4.code == "local_only"
+}
+
+test "validation errors never echo the password" {
+    let secret: str = "hunter2-secret-password"
+    let t: Target = Target { host: "10.0.0.1", port: 5432u16, user: "bgres", password: secret.clone(), database: "shop" }
+    let e: DbError = target_error(t)
+    assert e.code == "local_only"
+    assert !e.message.contains(secret)
+    assert !e.detail.contains(secret)
+    assert !e.hint.contains(secret)
+}
+
+test "open rejects non-local hosts before dialing and hides the password" {
+    provide { std.sys.Host } {
+        let secret: str = "hunter2-secret-password"
+        let t: Target = Target { host: "localhost.evil.com", port: 5432u16, user: "bgres", password: secret.clone(), database: "shop" }
+        let res: Result<(), DbError> = try {
+            let c: pg.Conn = open(t)?
+            c.close()
+            .Ok(())
+        } catch { e => .Err(e) }
+        match move res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.code == "local_only"
+                assert !e.message.contains(secret)
+                assert !e.detail.contains(secret)
+                assert !e.hint.contains(secret)
+            }
+        }
+    }
+}
+
+test "error mapping preserves server message, detail, hint, and SQLSTATE" {
+    let srv: pg.ServerError = pg.ServerError {
+        severity: "ERROR"
+        code: "42P01"
+        message: "relation does not exist"
+        detail: "detail text"
+        hint: "check the name"
+    }
+    let mapped: DbError = map_error(pg.Error.Server(srv))
+    assert mapped.code == "42P01"
+    assert mapped.message == "relation does not exist"
+    assert mapped.detail == "detail text"
+    assert mapped.hint == "check the name"
+}
+
+test "error mapping covers every client error variant" {
+    let errs: [pg.Error] = [
+        pg.Error.Config("bad config"),
+        pg.Error.Io("connection refused"),
+        pg.Error.Protocol("bad frame"),
+        pg.Error.Auth("auth failed"),
+        pg.Error.Tls("handshake failed"),
+        pg.Error.Codec("bad value"),
+        pg.Error.Closed,
+        pg.Error.Unsupported("ipv6"),
+    ]
+    let codes: [str] = ["config", "io", "protocol", "auth", "tls", "codec", "closed", "unsupported"]
+    for i in 0u64..errs.len() {
+        let mapped: DbError = map_error(errs[i])
+        assert mapped.code == codes[i]
+        assert mapped.message.len() > 0u64
+    }
+}
+
+test "row conversion: NULL stays None and UTF-8 decodes" {
+    let none_cell: Option<Vec<u8>> = .None
+    assert convert_cell(none_cell).is_none()
+
+    let hi: Vec<u8> = [104u8, 105u8]
+    let some_cell: Option<Vec<u8>> = .Some(move hi)
+    let decoded: Option<str> = convert_cell(some_cell)
+    assert decoded == .Some("hi")
+}
+
+test "row conversion: invalid UTF-8 does not crash" {
+    let raw_bytes: Vec<u8> = [102u8, 255u8, 254u8, 128u8, 111u8]
+    let raw: Option<Vec<u8>> = .Some(move raw_bytes)
+    let text: str = convert_cell(raw) ?? ""
+    assert std.bytes.is_valid_utf8(text)
+    assert text.starts_with("f")
+    assert text.ends_with("o")
+    assert text.len() > 2u64
+}
+
+test "row conversion: truncates at max_rows and keeps column alignment" {
+    let raw_rows: Vec<Vec<Option<Vec<u8>>>> = []
+
+    let r0: Vec<Option<Vec<u8>>> = []
+    let ab: Vec<u8> = [97u8, 98u8]
+    r0.push(.None)
+    r0.push(.Some(move ab))
+    raw_rows.push(move r0)
+
+    let r1: Vec<Option<Vec<u8>>> = []
+    let c: Vec<u8> = [99u8]
+    r1.push(.Some(move c))
+    r1.push(.None)
+    raw_rows.push(move r1)
+
+    let r2: Vec<Option<Vec<u8>>> = []
+    let d1: Vec<u8> = [100u8]
+    let d2: Vec<u8> = [100u8]
+    r2.push(.Some(move d1))
+    r2.push(.Some(move d2))
+    raw_rows.push(move r2)
+
+    let (out, truncated): (Vec<Vec<Option<str>>>, bool) = convert_rows(move raw_rows, 2u64)
+    assert truncated
+    assert out.len() == 2u64
+    assert out[0u64].len() == 2u64
+    assert out[0u64][0u64].is_none()
+    assert out[0u64][1u64] == .Some("ab")
+    assert out[1u64][0u64] == .Some("c")
+    assert out[1u64][1u64].is_none()
+}
+
+test "row conversion: exact max_rows is not truncated" {
+    let raw_rows: Vec<Vec<Option<Vec<u8>>>> = []
+    let r0: Vec<Option<Vec<u8>>> = []
+    let x: Vec<u8> = [120u8]
+    r0.push(.Some(move x))
+    raw_rows.push(move r0)
+    let (out, truncated): (Vec<Vec<Option<str>>>, bool) = convert_rows(move raw_rows, 1u64)
+    assert !truncated
+    assert out.len() == 1u64
+    assert out[0u64][0u64] == .Some("x")
+}
+
+test "grid conversion carries columns, rows, tag, affected, and elapsed time" {
+    let fields: Vec<pg.FieldDesc> = []
+    fields.push(pg.FieldDesc { name: "id", table_oid: 0u32, col_attr: 0i16, type_oid: 23u32, type_size: 4i16, type_mod: -1i32, format: 0u16 })
+    fields.push(pg.FieldDesc { name: "note", table_oid: 0u32, col_attr: 0i16, type_oid: 25u32, type_size: -1i16, type_mod: -1i32, format: 0u16 })
+
+    let raw_rows: Vec<Vec<Option<Vec<u8>>>> = []
+    let r0: Vec<Option<Vec<u8>>> = []
+    let one: Vec<u8> = [49u8]
+    r0.push(.Some(move one))
+    r0.push(.None)
+    raw_rows.push(move r0)
+    let r1: Vec<Option<Vec<u8>>> = []
+    let two: Vec<u8> = [50u8]
+    r1.push(.Some(move two))
+    r1.push(.None)
+    raw_rows.push(move r1)
+
+    let res: pg.QueryResult = pg.QueryResult {
+        fields
+        rows: raw_rows
+        rows_affected: 2i64
+        command_tag: "SELECT 2"
+    }
+    let g: Grid = grid_from_result(move res, 1u64, 7u64)
+    assert g.columns.len() == 2u64
+    assert g.columns[0u64] == "id"
+    assert g.columns[1u64] == "note"
+    assert g.rows.len() == 1u64
+    assert g.rows[0u64][0u64] == .Some("1")
+    assert g.rows[0u64][1u64].is_none()
+    assert g.affected == 2i64
+    assert g.tag == "SELECT 2"
+    assert g.truncated
+    assert g.elapsed_ms == 7u64
+}
+
+test "page SQL quotes identifiers and asks for limit+1 rows" {
+    let weird: TableRef = TableRef { schema: "public", name: "Weird \"Name", is_view: false, est_rows: 0i64 }
+    let weird_pk: [str] = ["id"]
+    let sql: str = build_page_sql(weird, .Some("Odd \"Column"), true, weird_pk, 20u64, 10u64)?
+    assert sql == "SELECT * FROM \"public\".\"Weird \"\"Name\" ORDER BY \"Odd \"\"Column\" DESC, \"id\" ASC LIMIT 11 OFFSET 20"
+
+    let plain: TableRef = TableRef { schema: "public", name: "orders", is_view: false, est_rows: 600i64 }
+    let plain_pk: [str] = ["id"]
+    let sql2: str = build_page_sql(plain, .None, true, plain_pk, 0u64, 0u64)?
+    assert sql2 == "SELECT * FROM \"public\".\"orders\" ORDER BY \"id\" ASC LIMIT 1 OFFSET 0"
+
+    let sql3: str = build_page_sql(plain, .Some("id"), false, plain_pk, 40u64, 25u64)?
+    assert sql3 == "SELECT * FROM \"public\".\"orders\" ORDER BY \"id\" ASC LIMIT 26 OFFSET 40"
+
+    let sql4: str = build_page_sql(plain, .Some("id; DROP TABLE orders"), false, plain_pk, 0u64, 9_223_372_036_854_775_807u64)?
+    assert sql4 == "SELECT * FROM \"public\".\"orders\" ORDER BY \"id; DROP TABLE orders\" ASC, \"id\" ASC LIMIT 9223372036854775807 OFFSET 0"
+
+    let desc_pk: str = build_page_sql(plain, .Some("id"), true, plain_pk, 0u64, 5u64)?
+    assert desc_pk == "SELECT * FROM \"public\".\"orders\" ORDER BY \"id\" DESC LIMIT 6 OFFSET 0"
+
+    let no_pk: str = build_page_sql(plain, .Some("status"), false, [], 0u64, 5u64)?
+    assert no_pk == "SELECT * FROM \"public\".\"orders\" ORDER BY \"status\" ASC LIMIT 6 OFFSET 0"
+}
+
+test "page SQL appends primary key columns in key order as tie-breakers" {
+    let items: TableRef = TableRef { schema: "public", name: "order_items", is_view: false, est_rows: 0i64 }
+    let items_pk: [str] = ["order_id", "product_id"]
+    let sql: str = build_page_sql(items, .None, false, items_pk, 0u64, 10u64)?
+    assert sql == "SELECT * FROM \"public\".\"order_items\" ORDER BY \"order_id\" ASC, \"product_id\" ASC LIMIT 11 OFFSET 0"
+
+    let sql2: str = build_page_sql(items, .Some("product_id"), true, items_pk, 20u64, 10u64)?
+    assert sql2 == "SELECT * FROM \"public\".\"order_items\" ORDER BY \"product_id\" DESC, \"order_id\" ASC LIMIT 11 OFFSET 20"
+
+    let sql3: str = build_page_sql(items, .Some("order_id"), false, items_pk, 0u64, 10u64)?
+    assert sql3 == "SELECT * FROM \"public\".\"order_items\" ORDER BY \"order_id\" ASC, \"product_id\" ASC LIMIT 11 OFFSET 0"
+}

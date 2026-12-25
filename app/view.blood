@@ -1,0 +1,536 @@
+namespace bgres.app
+
+fn safe_text(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if ui.tokens.is_hidden_or_control(c) { out.push(" ") } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+fn short(s: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in s.chars() {
+        if count == 35 { out.push("…"); break }
+        if ui.tokens.is_hidden_or_control(c) { out.push(" ") } else { out.push(std.text.from_scalar(c)) }
+        count += 1
+    }
+    out
+}
+
+fn left_cut(s: str, pixels: f32) -> str {
+    let bytes = std.num.min(s.len(), (std.num.max(0.0, pixels) / 8.0).to_u64())
+    let start = s.floor_char_boundary(bytes)
+    s[start..s.len()].clone()
+}
+
+fn count(n: i64) -> str {
+    let raw = "${n}"
+    let out = ""
+    for i in 0..raw.len() {
+        if i > 0 && (raw.len() - i) % 3 == 0 { out.push(",") }
+        out.push(raw[i..i + 1])
+    }
+    out
+}
+
+fn numeric_type(typ: str) -> bool {
+    typ.contains("int") || typ.contains("numeric") || typ.contains("decimal") || typ.contains("real") || typ.contains("double")
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let sidebar = v.style(ui.Style { bg: .Some(theme.panel()), border_w: 1.0, border: .Some(theme.border()), pad: ui.Insets { left: 16.0, right: 16.0, top: 44.0, bottom: 20.0 } })
+    let primary = v.style(ui.Style { bg: .Some(theme.accent()), hover_bg: .Some(theme.accent_hover()), radius: 8.0, font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center), color: .Some(theme.white()) })
+    let row_style = v.style(ui.Style { radius: 6.0, hover_bg: .Some(theme.surface()), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let selected_style = v.style(ui.Style { radius: 6.0, bg: .Some(theme.selected()), hover_bg: .Some(theme.selected()), color: .Some(theme.accent()), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    let eyebrow = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(theme.muted()) })
+    let dot = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_REGULAR), color: .Some(theme.connected()) })
+    let header_style = v.style(ui.Style { bg: .Some(theme.panel()) })
+    let hairline = v.style(ui.Style { bg: .Some(theme.border()) })
+    let grid_row = v.style(ui.Style { hover_bg: .Some(theme.surface()) })
+    let header_name = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 0.0), text_trim: .Cap })
+    let header_type = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(theme.muted()), pad: ui.Insets.xy(12.0, 0.0), text_trim: .Cap })
+    let header_num = v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Right), pad: ui.Insets.xy(12.0, 0.0), text_trim: .Cap })
+    let type_num = v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Right), color: .Some(theme.muted()), pad: ui.Insets.xy(12.0, 0.0), text_trim: .Cap })
+    let thumb = v.style(ui.Style { bg: .Some(theme.muted()), radius: 4.0 })
+    let track = v.style(ui.Style { bg: .Some(theme.surface()), radius: 4.0 })
+    let heading = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let editor_frame = v.style(ui.Style { border_w: 1.0, border: .Some(if s.editor_focused { theme.accent() } else { theme.border() }), radius: 8.0, clip_children: true })
+    let error_panel = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(theme.panel(), theme.error(), 0.10)), border_w: 1.0, border: .Some(theme.error()), radius: 8.0, pad: ui.Insets.all(12.0) })
+    let error_style = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(theme.error()) })
+    let field_style = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_REGULAR), bg: .Some(theme.background()), border_w: 1.0, border: .Some(theme.border()), pressed_border: .Some(theme.accent()), radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+    let hint_field = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_REGULAR), color: .Some(theme.muted()), bg: .Some(theme.background()), border_w: 1.0, border: .Some(theme.border()), pressed_border: .Some(theme.accent()), radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+    let quiet = v.style(ui.Style { bg: .Some(theme.panel()), hover_bg: .Some(theme.surface()), radius: 6.0, font: ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center) })
+    let tab_group = v.style(ui.Style { bg: .Some(theme.surface()), radius: 8.0, pad: ui.Insets.all(2.0) })
+    let tab_style = v.style(ui.Style { bg: .Some(theme.surface()), hover_bg: .Some(theme.border()), radius: 6.0, font: ui.Font.aligned(15.0, ui.FACE_MEDIUM, .Center) })
+    let active_tab = v.style(ui.Style { bg: .Some(theme.selected()), color: .Some(theme.accent()), radius: 6.0, font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center) })
+    let root = v.style(ui.Style { bg: .Some(theme.background()) })
+    let card = v.style(ui.Style { bg: .Some(theme.panel()), border_w: 1.0, border: .Some(theme.border()), radius: 12.0, pad: ui.Insets.all(24.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) })
+    let caption = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_REGULAR), color: .Some(theme.muted()) })
+    let number = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0), font: ui.Font.sized(16.0, ui.FACE_REGULAR), text_align: .Some(.Right), text_trim: .Cap })
+    let null_cell = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0), font: ui.Font.sized(16.0, ui.FACE_REGULAR), color: .Some(theme.muted()), text_trim: .Cap })
+    let cell_style = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0), font: ui.Font.sized(16.0, ui.FACE_REGULAR), text_trim: .Cap })
+    let body = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_REGULAR) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        if !s.connected {
+            v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.col("card", ui.Box { w: .Fixed(480.0), gap: 8.0, style: card }) { mut v =>
+                    v.text("brand", "◆  b-gres", heading)
+                    v.text("title", "Connect to Postgres", title)
+                    v.text("caption", "Connects only to databases on this Mac.", caption)
+                    v.spacer("caption_gap", .Fixed(1.0), .Fixed(16.0))
+                    v.row("address_fields", ui.Box { gap: 12.0 }) { mut v =>
+                        v.col("host_group", ui.Box { gap: 4.0 }) { mut v =>
+                            v.text("host_label", "Host", caption)
+                            v.field("host", "Host", s.host, ui.FieldSpec { h: .Fixed(40.0), style: field_style }, |move x| .Host(move x))
+                        }
+                        v.col("port_group", ui.Box { w: .Fixed(120.0), gap: 4.0 }) { mut v =>
+                            v.text("port_label", "Port", caption)
+                            v.field("port", "Port", s.port, ui.FieldSpec { h: .Fixed(40.0), style: field_style }, |move x| .Port(move x))
+                        }
+                    }
+                    v.spacer("user_gap", .Fixed(1.0), .Fixed(8.0))
+                    v.text("user_label", "User", caption)
+                    v.field("user", "User", s.user, ui.FieldSpec { h: .Fixed(40.0), style: field_style }, |move x| .User(move x))
+                    v.spacer("password_gap", .Fixed(1.0), .Fixed(8.0))
+                    v.text("password_label", "Password", caption)
+                    let mask = ""
+                    for _ in s.password.chars() { mask.push("•") }
+                    v.field("password", "Password", mask, ui.FieldSpec { h: .Fixed(40.0), style: if s.password.is_empty() { hint_field } else { field_style } }, |move _x| .Password(""))
+                    v.on_input { move e =>
+                        match move e.kind {
+                            .Text { text } => .Send(.PasswordAppend(text.clone()))
+                            .Composing { .. } => .Take
+                            .Key { key: .Char { ch: 'a' }, .. } => if e.mods.cmd { .Send(.PasswordSelectAll) } else { .Take }
+                            .Key { key: .Char { ch: 'v' }, .. } => if e.mods.cmd { .Send(.PasswordPaste) } else { .Take }
+                            .Key { key: .Backspace, .. } => .Send(.PasswordBackspace)
+                            .Key { key: .Space, .. } => .Send(.PasswordAppend(" "))
+                            .Key { key: .Enter, .. } => .Send(.Connect)
+                            .Key { key: .Tab, .. } => .Pass
+                            .Key { .. } => .Take
+                            _ => .Pass
+                        }
+                    }
+                    v.spacer("database_gap", .Fixed(1.0), .Fixed(8.0))
+                    v.text("database_label", "Database", caption)
+                    v.field("database", "Database", s.database, ui.FieldSpec { h: .Fixed(40.0), style: field_style }, |move x| .Database(move x))
+                    if s.error is .Some(e) { v.text("error", safe_text(e.message), error_style) }
+                    v.spacer("button_gap", .Fixed(1.0), .Fixed(16.0))
+                    let label = if s.running { "Connecting..." } else { "Connect →" }
+                    v.button_box("connect", label, .Fill, .Fixed(40.0), primary, .Connect)
+                    v.key(.Enter, ui.Mods {}, .Connect)
+                }
+            }
+        } else {
+            v.row("workspace", ui.Box { h: .Fill }) { mut v =>
+                v.col("sidebar", ui.Box { w: .Fixed(theme.SIDEBAR), h: .Fill, gap: 8.0, style: sidebar }) { mut v =>
+                    v.row("db_title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.text("dot", "●", dot)
+                        v.text("database", safe_text(s.database), heading)
+                    }
+                    v.text("address", "${safe_text(s.host)}:${safe_text(s.port)}", caption)
+                    v.field("filter", "Filter tables", s.filter, ui.FieldSpec { h: .Fixed(40.0), style: if s.filter.is_empty() { hint_field } else { field_style } }, |move x| .Filter(move x))
+                    v.scroll("tables", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                        let last = ""
+                        for i in 0..s.tables.len() {
+                            let table = s.tables[i]
+                            if s.filter.is_empty() || table.name.contains(s.filter) || table.schema.contains(s.filter) {
+                                if table.schema != last { v.text("schema${i}", safe_text(table.schema).upper(), eyebrow); last = table.schema.clone() }
+                                let marker = if table.is_view { "view" } else { "~${count(table.est_rows)}" }
+                                let st = if s.selected is .Some(ix) && ix == i { selected_style } else { row_style }
+                                v.row("table${i}", ui.Box { h: .Fixed(theme.ROW), align: .Center, style: st, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                    v.on_click(.Select(i))
+                                    v.text("name", safe_text(table.name), cell_style)
+                                    v.space()
+                                    v.text("count", marker, caption)
+                                }
+                            }
+                        }
+                    }
+                    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                        v.button_box("refresh", "Refresh", .Fixed(100.0), .Fixed(32.0), quiet, .Refresh)
+                        v.button_box("disconnect", "Disconnect", .Fixed(100.0), .Fixed(32.0), quiet, .Disconnect)
+                    }
+                }
+                v.col("main", ui.Box { h: .Fill, gap: 0.0, pad: ui.Insets { left: 20.0, right: 0.0, top: 16.0, bottom: 16.0 } }) { mut v =>
+                    v.row("tabs", ui.Box { h: .Fixed(48.0), align: .Center, gap: 8.0 }) { mut v =>
+                        if s.sql_tab { v.text("table_title", "Query", heading) }
+                        else if s.selected is .Some(ix) {
+                            if ix < s.tables.len() {
+                                v.text("table_title", safe_text(s.tables[ix].name), heading)
+                                v.text("schema_title", safe_text(s.tables[ix].schema), caption)
+                            }
+                        }
+                        v.space()
+                        v.row("segmented", ui.Box { w: .Hug, style: tab_group }) { mut v =>
+                            v.button_box("data", "Data", .Fixed(80.0), .Fixed(32.0), if s.sql_tab { tab_style } else { active_tab }, .DataTab)
+                            v.button_box("sql", "SQL", .Fixed(80.0), .Fixed(32.0), if s.sql_tab { active_tab } else { tab_style }, .SqlTab)
+                        }
+                        v.spacer("tab_margin", .Fixed(20.0), .Fixed(1.0))
+                    }
+                    v.rect("top_rule", ui.Box { h: .Fixed(1.0), style: hairline })
+                    if s.sql_tab {
+                        v.col("editor_wrap", ui.Box { h: .Fixed(202.0), pad: ui.Insets { left: 0.0, right: 16.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                            v.col("editor_frame", ui.Box { h: .Fixed(202.0), style: editor_frame }) { mut v =>
+                                let window_width = v.width()
+                                v.vw = std.num.max(100.0, window_width - theme.SIDEBAR - 38.0)
+                                editor_view(mut v, "sql_editor", s.editor, 200.0, |event| .SqlEditor(event.clone()))
+                                v.vw = window_width
+                            }
+                        }
+                        v.row("toolbar", ui.Box { h: .Fixed(56.0), gap: 12.0, align: .Center, pad: ui.Insets { left: 0.0, right: 16.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                            v.button_box("run", if s.running { "Running..." } else { "Run →" }, .Fixed(110.0), .Fixed(40.0), primary, .Run)
+                            v.text("shortcut", "⌘↵", caption)
+                            v.space()
+                            if s.sql_grid is .Some(g) {
+                                let stats = if g.columns.is_empty() { "${g.elapsed_ms} ms" } else { "${g.rows.len()} ${if g.rows.len() == 1 { "row" } else { "rows" }}  ·  ${g.elapsed_ms} ms" }
+                                v.text("sql_stats", stats, caption)
+                            }
+                        }
+                        if s.sql_grid is .None && s.error is .None && !s.running {
+                            v.col("query_empty", ui.Box { h: .Fill, justify: .Center, align: .Center }) { mut v => v.text("message", "Run a query to see results.", caption) }
+                        }
+                        v.key(.Enter, ui.Mods { cmd: true }, .Run)
+                    } else {
+                        if s.selected is .None {
+                            v.col("data_empty", ui.Box { h: .Fill, justify: .Center, align: .Center }) { mut v => v.text("message", "Select a table to browse its rows.", caption) }
+                        }
+                    }
+                    if s.running { v.text("running", "Running...", caption) }
+                    if s.error is .Some(e) {
+                        v.col("error_wrap", ui.Box { pad: ui.Insets { left: 0.0, right: 16.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                            v.col("error_panel", ui.Box { style: error_panel, gap: 8.0 }) { mut v =>
+                                v.text("error", safe_text(e.message), error_style)
+                                if !e.detail.is_empty() { v.text("detail", safe_text(e.detail), caption) }
+                                if !e.hint.is_empty() { v.text("hint", safe_text(e.hint), caption) }
+                            }
+                        }
+                    }
+                    let shown_grid = if s.sql_tab { s.sql_grid.clone() } else { s.grid.clone() }
+                    if shown_grid is .Some(g) {
+                        if s.sql_tab && g.columns.is_empty() {
+                            v.text("tag", safe_text(g.tag), caption)
+                        } else {
+                        if g.truncated && s.sql_tab { v.text("truncated", "Results truncated at 1000 rows.", caption) }
+                        if g.columns.is_empty() { v.text("tag", safe_text(g.tag), body) }
+                        let has_types = false
+                        if !s.sql_tab {
+                            for i in 0..g.columns.len() {
+                                if i < s.columns.len() && !s.columns[i].type_name.is_empty() { has_types = true }
+                            }
+                        }
+                        let header_h = if has_types { 48.0 } else { 32.0 }
+                        let widths: Vec<f32> = []
+                        let numerics: Vec<bool> = []
+                        let total: f32 = 0.0
+                        for i in 0..g.columns.len() {
+                            let label = safe_text(g.columns[i])
+                            let numeric = false
+                            if !s.sql_tab && i < s.columns.len() {
+                                let col = s.columns[i]
+                                numeric = numeric_type(col.type_name)
+                                if col.primary_key { label.push("  key") }
+                            }
+                            if s.order_by is .Some(order) { if order == g.columns[i] && !s.sql_tab { label.push(if s.desc { " ↓" } else { " ↑" }) } }
+                            let width = v.measure_text(label, ui.Font.sized(14.0, ui.FACE_SEMIBOLD)) + 24.0
+                            for row in g.rows {
+                                if i < row.len() {
+                                    if row[i] is .Some(value) {
+                                        let measured = v.measure_text(short(value), ui.Font.sized(16.0, ui.FACE_REGULAR)) + 24.0
+                                        if measured > width { width = measured }
+                                    }
+                                }
+                            }
+                            if s.sql_tab {
+                                let seen = false
+                                let all_numeric = for row in g.rows {
+                                    if i < row.len() {
+                                        if row[i] is .Some(value) {
+                                            seen = true
+                                            if !(try std.num.parse_f64(value)).is_ok() { break false }
+                                        }
+                                    }
+                                } else { true }
+                                numeric = seen && all_numeric
+                            } else if i < s.columns.len() {
+                                let measured_type = v.measure_text(safe_text(s.columns[i].type_name), ui.Font.sized(14.0, ui.FACE_REGULAR)) + 24.0
+                                if measured_type > width { width = measured_type }
+                            }
+                            numerics.push(numeric)
+                            widths.push(std.num.clamp(width, 80.0, 320.0))
+                            total += std.num.clamp(width, 80.0, 320.0)
+                        }
+                        let available = std.num.max(100.0, v.width() - theme.SIDEBAR - 20.0)
+                        let max_x = std.num.max(0.0, total - available)
+                        let x = std.num.clamp(s.scroll_x, 0.0, max_x)
+                        let first: u64 = 0
+                        let advance: f32 = 0.0
+                        while first + 1 < widths.len() && advance + widths[first] <= x {
+                            advance += widths[first]
+                            first += 1
+                        }
+                        let clipped = x - advance
+                        let has_footer = !s.sql_tab && s.selected is .Some(ix) && ix < s.tables.len()
+                        let list_view = std.num.max(100.0, v.height() - 32.0 - 48.0 - 1.0 - (if s.sql_tab { 258.0 } else { 0.0 }) - header_h - 1.0 - (if max_x > 0.0 { 12.0 } else { 0.0 }) - (if has_footer { 33.0 } else { 0.0 }))
+                        let max_y = std.num.max(0.0, g.rows.len().to_f32() * 32.0 - list_view)
+                        let y = std.num.clamp(s.scroll_y, 0.0, max_y)
+                        let heights: Vec<i64> = []
+                        let heads: Vec<bool> = []
+                        for _ in 0..g.rows.len() { heights.push(ui.engine.units(32.0)); heads.push(false) }
+                        let list = ui.VList.from(g.rows.len() + 1, 0, heights, heads, list_view, 64.0)
+                        let _ = list.scroll_to(ui.engine.units(y))
+                        let at = list.shown()
+                        v.col("results_area", ui.Box { h: .Fill }) { mut v =>
+                            v.row("headers", ui.Box { h: .Fixed(header_h), style: header_style }) { mut v =>
+                                for i in first..g.columns.len() {
+                                    let label = safe_text(g.columns[i])
+                                    let typ = ""
+                                    let numeric = numerics[i]
+                                    if !s.sql_tab && i < s.columns.len() {
+                                        let col = s.columns[i]
+                                        typ = safe_text(col.type_name)
+                                        if col.primary_key { label.push("  key") }
+                                    }
+                                    if s.order_by is .Some(order) { if order == g.columns[i] && !s.sql_tab { label.push(if s.desc { " ↓" } else { " ↑" }) } }
+                                    let part = if i == first { clipped } else { 0.0 }
+                                    let visible = widths[i] - part
+                                    v.col("h${i}", ui.Box { w: .Fixed(visible), h: .Fixed(header_h), justify: .Center }) { mut v =>
+                                        v.on_click(.Sort(g.columns[i].clone()))
+                                        v.text_box("name", if numeric { label.clone() } else { left_cut(label, part) }, .Fill, .Fixed(19.0), if numeric { header_num } else { header_name })
+                                        if has_types {
+                                            v.text_box("type", if numeric { typ.clone() } else { left_cut(typ, part) }, .Fill, .Fixed(19.0), if numeric { type_num } else { header_type })
+                                        }
+                                    }
+                                }
+                            }
+                            v.rect("header_rule", ui.Box { h: .Fixed(1.0), style: hairline })
+                            v.col("results_wrap", ui.Box { h: .Fill }) { mut v =>
+                                v.list("results", ui.Box { h: .Fill }, at) { mut v =>
+                                    for i in at.first..at.end {
+                                        v.col_ix(i, ui.Box { h: .Fixed(32.0), style: grid_row }) { mut v =>
+                                            v.row("cells", ui.Box { h: .Fixed(31.0) }) { mut v =>
+                                                for j in first..g.rows[i].len() {
+                                                    let value = cell(g.rows[i][j])
+                                                    let numeric = if j < numerics.len() { numerics[j] } else { false }
+                                                    let st = if g.rows[i][j].is_none() { null_cell } else if numeric { number } else { cell_style }
+                                                    let part = if j == first { clipped } else { 0.0 }
+                                                    v.text_box("c${j}", if numeric { short(value) } else { left_cut(short(value), part) }, .Fixed(widths[j] - part), .Fixed(28.0), st)
+                                                }
+                                            }
+                                            v.rect("rule", ui.Box { h: .Fixed(1.0), style: hairline })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        v.on_input { move e => match e.kind { .Wheel { dx, dy, .. } => if e.mods.shift || dx != 0.0 { .Send(.ScrollH(if dx != 0.0 { dx } else { dy }, max_x)) } else { .Send(.Scroll(dy, max_y)) }, _ => .Pass } }
+                        if max_x > 0.0 {
+                            let track_width = available
+                            let thumb_width = std.num.max(32.0, track_width * available / total)
+                            let thumb_offset = if max_x > 0.0 { (track_width - thumb_width) * x / max_x } else { 0.0 }
+                            v.row("scrollbar", ui.Box { h: .Fixed(12.0), align: .Center, style: track }) { mut v =>
+                                v.on_drag { ev => .Some(.ScrollHTo(ev.ratio_x(), max_x)) }
+                                v.spacer("before", .Fixed(thumb_offset), .Fixed(1.0))
+                                v.rect("thumb", ui.Box { w: .Fixed(thumb_width), h: .Fixed(6.0), style: thumb })
+                            }
+                        }
+                        if has_footer {
+                            let ix = s.selected ?? 0
+                            let start = if g.rows.is_empty() { 0 } else { s.offset + 1 }
+                            let end = s.offset + g.rows.len()
+                            let estimate = if s.tables[ix].is_view { "" } else { " of ~${count(s.tables[ix].est_rows)}" }
+                            v.rect("footer_rule", ui.Box { h: .Fixed(1.0), style: hairline })
+                            v.row("paging", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, right: 16.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                                v.text("range", "${start}–${end}${estimate}  ·  ${g.elapsed_ms} ms", caption)
+                                v.space()
+                                ui.kit.button(mut v, "previous", "Previous", ui.kit.ButtonStyle { disabled: s.offset == 0 || s.running }, .Dark, .Previous)
+                                ui.kit.button(mut v, "next", "Next", ui.kit.ButtonStyle { disabled: !g.truncated || s.running }, .Dark, .Next)
+                            }
+                        }
+                        }
+
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn on_test(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = update(mut s, move msg)
+    move cmds
+}
+
+test "headless validation and tabs" {
+    let s = State { port: "0" }
+    let w = ui.Scene.open<Msg>(512, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("center").child("card").child("connect") }, draw, on_test)
+    assert s.error.is_some()
+    s.connected = true
+    let w2 = ui.Scene.open<Msg>(512, 900.0, 600.0)
+    let _ = w2.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w2.input_with(mut s, .Activate { id: ui.key("root").child("workspace").child("main").child("tabs").child("segmented").child("sql") }, draw, on_test)
+    assert s.sql_tab
+}
+
+test "headless data displays null and handles sort" {
+    let s = State {
+        connected: true
+        tables: [Table { schema: "public", name: "items", is_view: false, est_rows: 1 }]
+        selected: .Some(0)
+        columns: [Column { name: "id", type_name: "integer", primary_key: true }]
+        grid: .Some(Grid { columns: ["id"], rows: [[.None], [.Some("")]], tag: "SELECT 2", truncated: false, elapsed_ms: 2 })
+    }
+    let w = ui.Scene.open<Msg>(512, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let text = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert text.contains("NULL")
+    w.input_with(mut s, .Activate { id: ui.key("root").child("workspace").child("main").child("results_area").child("headers").child("h0") }, draw, on_test)
+    assert s.order_by == .Some("id")
+    assert s.running
+}
+
+test "untrusted text hides control and directional characters" {
+    assert safe_text("a\u{202e}b\n") == "a b "
+    assert short("abcdefghijklmnopqrstuvwxyz") == "abcdefghijklmnopqrstuvwxyz"
+}
+
+test "password selection clears without rendering the secret" {
+    let s = State { password: "swordfish" }
+    let w = ui.Scene.open<Msg>(512, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let text = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert !text.contains("swordfish")
+    let id = ui.key("root").child("center").child("card").child("password")
+    w.input_with(mut s, .Focus { id }, draw, on_test)
+    w.input_with(mut s, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, on_test)
+    w.input_with(mut s, .Key { key: .Backspace }, draw, on_test)
+    assert s.password == ""
+}
+
+test "formatting and sorted header" {
+    assert count(1200345) == "1,200,345"
+    let s = State {
+        connected: true
+        tables: [Table { schema: "public", name: "items", is_view: false, est_rows: 1200 }]
+        selected: .Some(0)
+        order_by: .Some("id")
+        desc: true
+        columns: [Column { name: "id", type_name: "integer", primary_key: true }]
+        grid: .Some(Grid { columns: ["id"], rows: [[.Some("2")]], tag: "SELECT 1", truncated: false, elapsed_ms: 2 })
+    }
+    let w = ui.Scene.open<Msg>(512, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let text = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert text.contains("↓") && text.contains("1–1 of ~1,200")
+}
+
+test "wide results expose a scrollbar at 900 by 600" {
+    let columns: Vec<str> = []
+    let row: Vec<Option<str>> = []
+    for _ in 0..12 { columns.push("long_column_name"); row.push(.Some("a value")) }
+    let s = State {
+        connected: true
+        tables: [Table { schema: "public", name: "items", is_view: false, est_rows: 1 }]
+        selected: .Some(0)
+        grid: .Some(Grid { columns, rows: [row], tag: "SELECT 1", truncated: false, elapsed_ms: 2 })
+    }
+    let w = ui.Scene.open<Msg>(512, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.control(ui.key("root").child("workspace").child("main").child("scrollbar")) is .Some(_)
+    w.input_with(mut s, .Wheel { x: 400.0, y: 200.0, dx: 50.0, dy: 0.0 }, draw, on_test)
+    assert s.scroll_x > 0.0
+}
+
+test "grid wheel scrolls rows and header and reaches the last row" {
+    let columns: Vec<str> = []
+    let types: Vec<Column> = []
+    for c in 0..10 {
+        columns.push("column_${c}")
+        types.push(Column { name: "column_${c}", type_name: "text", primary_key: false })
+    }
+    let rows: Vec<Vec<Option<str>>> = []
+    for r in 1..101 {
+        let row: Vec<Option<str>> = []
+        let label = if r < 10 { "row_00${r}" } else if r < 100 { "row_0${r}" } else { "row_${r}" }
+        row.push(.Some(label))
+        for _ in 1..10 { row.push(.Some("wide_value_${r}")) }
+        rows.push(row)
+    }
+    let s = State {
+        connected: true
+        tables: [Table { schema: "public", name: "items", is_view: false, est_rows: 100 }]
+        selected: .Some(0)
+        columns: types
+        grid: .Some(Grid { columns, rows, tag: "SELECT 100", truncated: false, elapsed_ms: 2 })
+    }
+    let w = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let header_id = ui.key("root").child("workspace").child("main").child("results_area").child("headers")
+    let wrap_id = ui.key("root").child("workspace").child("main").child("results_area").child("results_wrap")
+    let .Some(hr) = w.rect_of(header_id) else { assert false; return }
+    let .Some(rr) = w.rect_of(wrap_id) else { assert false; return }
+    let row_x = rr.x + 100.0
+    let row_y = rr.y + 40.0
+    let head_x = hr.x + 100.0
+    let head_y = hr.y + hr.h * 0.5
+    let before = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert before.contains("row_001") && !before.contains("row_100")
+    w.input_with(mut s, .Wheel { x: row_x, y: row_y, dy: 100.0 }, draw, on_test)
+    assert s.scroll_y > 0.0
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let after_row = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert after_row != before && !after_row.contains("row_001")
+    let after_row_y = s.scroll_y
+    w.input_with(mut s, .Wheel { x: head_x, y: head_y, dy: 100.0 }, draw, on_test)
+    assert s.scroll_y > after_row_y
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Wheel { x: row_x, y: row_y, dy: 10000.0 }, draw, on_test)
+    let bottom = s.scroll_y
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let at_bottom = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert at_bottom.contains("row_100")
+    w.input_with(mut s, .Wheel { x: row_x, y: row_y, dy: 10000.0 }, draw, on_test)
+    assert s.scroll_y == bottom
+    w.input_with(mut s, .Wheel { x: head_x, y: head_y, dx: 50.0, dy: 0.0 }, draw, on_test)
+    assert s.scroll_x > 0.0
+}
+
+test "SQL editor works inside the workspace at 900 by 600" {
+    let s = State { connected: true, sql_tab: true }
+    let w = ui.Scene.open<Msg>(512, 900.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let id = ui.key("root").child("workspace").child("main").child("editor_wrap").child("editor_frame").child("sql_editor")
+    let .Some(rect) = w.rect_of(id) else { assert false; return }
+    assert rect.w > 500.0 && rect.h == 200.0
+    w.input_with(mut s, .Down { x: rect.x + 60.0, y: rect.y + 18.0 }, draw, on_test)
+    w.input_with(mut s, .Up { x: rect.x + 60.0, y: rect.y + 18.0 }, draw, on_test)
+    w.input_with(mut s, .Commit { text: "select 12" }, draw, on_test)
+    w.input_with(mut s, .Key { key: .Left }, draw, on_test)
+    w.input_with(mut s, .Key { key: .Backspace }, draw, on_test)
+    assert s.editor.text == "select 2"
+    let long = ""
+    for _ in 0..160 { long.push("x") }
+    w.input_with(mut s, .Commit { text: long }, draw, on_test)
+    assert s.editor.scroll_x > 500.0
+}
+
+test "SQL command displays its tag and time without an empty grid" {
+    let s = State { connected: true, sql_tab: true, sql_grid: .Some(Grid { columns: [], rows: [], tag: "UPDATE 1", truncated: false, elapsed_ms: 5 }) }
+    let w = ui.Scene.open<Msg>(512, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let text = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert text.contains("UPDATE 1") && text.contains("5 ms") && !text.contains("0 rows")
+    assert w.control(ui.key("root").child("workspace").child("main").child("results_area")) is .None
+}

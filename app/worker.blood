@@ -1,0 +1,106 @@
+namespace bgres.app
+
+pub struct Job { pub generation: u64, pub request: Request }
+pub struct Answer { pub generation: u64, pub response: Response }
+pub struct Mailbox { pub job: Option<Job> = .None, pub answer: Option<Answer> = .None, pub generation: u64 = 0, pub shutdown: bool = false }
+
+fn table(t: bgres.db.TableRef) -> Table { Table { schema: t.schema.clone(), name: t.name.clone(), is_view: t.is_view, est_rows: t.est_rows } }
+fn tables(ts: Vec<bgres.db.TableRef>) -> Vec<Table> {
+    let out: Vec<Table> = []
+    for t in ts { out.push(table(t)) }
+    out
+}
+fn grid(g: bgres.db.Grid) -> Grid {
+    Grid { columns: g.columns.clone(), rows: g.rows.clone(), tag: g.tag.clone(), truncated: g.truncated, elapsed_ms: g.elapsed_ms }
+}
+fn error(e: bgres.db.DbError) -> Response { .Error(Error { message: e.message.clone(), detail: e.detail.clone(), hint: e.hint.clone() }) }
+fn answer(shared: std.sync.Shared<std.sync.Mutex<Mailbox>>, generation: u64, move response: Response) {
+    std.sync.Shared.with_mutex<Mailbox, ()>(shared, |mut m| { if m.generation == generation { m.answer = .Some(Answer { generation, response: move response }) } })
+}
+fn next_job(shared: std.sync.Shared<std.sync.Mutex<Mailbox>>) -> Option<Job> {
+    std.sync.Shared.with_mutex<Mailbox, Option<Job>>(shared, |mut m| std.mem.replace(mut m.job, .None))
+}
+fn session_job(shared: std.sync.Shared<std.sync.Mutex<Mailbox>>, gen: u64) -> Option<Job> {
+    std.sync.Shared.with_mutex<Mailbox, Option<Job>>(shared, |mut m| {
+        if m.generation == gen { std.mem.replace(mut m.job, .None) } else { .None }
+    })
+}
+fn generation(shared: std.sync.Shared<std.sync.Mutex<Mailbox>>) -> u64 {
+    std.sync.Shared.with_mutex<Mailbox, u64>(shared, |mut m| m.generation)
+}
+
+fn stopped(shared: std.sync.Shared<std.sync.Mutex<Mailbox>>) -> bool {
+    std.sync.Shared.with_mutex<Mailbox, bool>(shared, |mut m| m.shutdown)
+}
+
+fn session(mut c: pg.Conn, gen: u64, shared: std.sync.Shared<std.sync.Mutex<Mailbox>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let initial = try bgres.db.list_tables(mut c)
+    match initial {
+        .Err(e) => { answer(shared, gen, error(e)); return }
+        .Ok(ts) => answer(shared, gen, .Connected(tables(ts)))
+    }
+    while generation(shared) == gen && !stopped(shared) {
+        if session_job(shared, gen) is .Some(job) {
+            if job.generation == gen {
+                match job.request {
+                    .Refresh => {
+                        let result = try bgres.db.list_tables(mut c)
+                        match result { .Ok(ts) => answer(shared, gen, .Tables(tables(ts))), .Err(e) => answer(shared, gen, error(e)) }
+                    }
+                    .Page { table: t, order_by, desc, offset } => {
+                        let tr = bgres.db.TableRef { schema: t.schema.clone(), name: t.name.clone(), is_view: t.is_view, est_rows: t.est_rows }
+                        let result = try {
+                            let cs = bgres.db.list_columns(mut c, tr)?
+                            let g = bgres.db.page(mut c, tr, order_by, desc, offset, 100)?
+                            (cs, g)
+                        }
+                        match result {
+                            .Err(e) => answer(shared, gen, error(e))
+                            .Ok((cs, g)) => {
+                                let columns: Vec<Column> = []
+                                for col in cs { columns.push(Column { name: col.name.clone(), type_name: col.type_name.clone(), primary_key: col.primary_key }) }
+                                answer(shared, gen, .Page { columns, grid: grid(g) })
+                            }
+                        }
+                    }
+                    .Sql(sql) => {
+                        let result = try {
+                            let gs = bgres.db.run_sql(mut c, sql, 1000)?
+                            let ts = bgres.db.list_tables(mut c)?
+                            (gs, ts)
+                        }
+                        match result {
+                            .Err(e) => answer(shared, gen, error(e))
+                            .Ok((gs, ts)) => {
+                                let selected = Grid { columns: [], rows: [], tag: "", truncated: false, elapsed_ms: 0 }
+                                let found = false
+                                for g in gs { if !g.columns.is_empty() { selected = grid(g); found = true } else if !found { selected = grid(g) } }
+                                answer(shared, gen, .Sql { grid: move selected, tables: tables(ts) })
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else { std.tasks.sleep(std.time.millis(30)) ?? () }
+    }
+}
+
+pub fn worker(move shared: std.sync.Shared<std.sync.Mutex<Mailbox>>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex<Mailbox>(move shared)
+    while !stopped(shared) {
+        if next_job(shared) is .Some(job) {
+            match job.request {
+                .Connect { host, port, user, password, database } => {
+                    let target = bgres.db.Target { host: host.clone(), port, user: user.clone(), password: password.clone(), database: database.clone() }
+                    let result = try bgres.db.open(target)
+                    match move result {
+                        .Err(e) => answer(shared, job.generation, error(e))
+                        .Ok(c) => { session(mut c, job.generation, shared); pg.Conn.close(move c) }
+                    }
+                }
+                _ => {}
+            }
+        } else { std.tasks.sleep(std.time.millis(30)) ?? () }
+    }
+}

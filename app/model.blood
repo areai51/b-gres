@@ -1,0 +1,332 @@
+namespace bgres.app
+
+pub struct Table { pub schema: str, pub name: str, pub is_view: bool, pub est_rows: i64 }
+pub struct Column { pub name: str, pub type_name: str, pub primary_key: bool }
+pub struct Grid { pub columns: Vec<str>, pub rows: Vec<Vec<Option<str>>>, pub tag: str, pub truncated: bool, pub elapsed_ms: u64 }
+pub struct Error { pub message: str, pub detail: str, pub hint: str }
+pub enum Request {
+    Connect { host: str, port: u16, user: str, password: str, database: str }
+    Refresh
+    Page { table: Table, order_by: Option<str>, desc: bool, offset: u64 }
+    Sql(str)
+}
+pub enum Response {
+    Connected(Vec<Table>), Tables(Vec<Table>), Page { columns: Vec<Column>, grid: Grid }, Sql { grid: Grid, tables: Vec<Table> }, Error(Error)
+}
+pub enum Msg {
+    Host(str), Port(str), User(str), Password(str), PasswordAppend(str), PasswordBackspace, PasswordSelectAll, PasswordPaste, Database(str), Filter(str), SqlEditor(EditorMsg), Noop, Scroll(f32, f32), ScrollH(f32, f32), ScrollHTo(f32, f32), ColumnsLeft, ColumnsRight
+    Connect, Disconnect, Refresh, Tick, Select(u64), DataTab, SqlTab, Sort(str), Previous, Next, Run
+    Response { generation: u64, response: Response }
+}
+pub struct State {
+    pub host: str = "localhost"
+    pub port: str = "5432"
+    pub user: str = "postgres"
+    pub password: str = ""
+    pub password_all: bool = false
+    pub database: str = "postgres"
+    pub filter: str = ""
+    pub editor: Editor = Editor.new("")
+    pub editor_focused: bool = false
+    pub connected: bool = false
+    pub running: bool = false
+    pub generation: u64 = 0
+    pub sql_tab: bool = false
+    pub tables: Vec<Table> = []
+    pub selected: Option<u64> = .None
+    pub columns: Vec<Column> = []
+    pub grid: Option<Grid> = .None
+    pub sql_grid: Option<Grid> = .None
+    pub order_by: Option<str> = .None
+    pub desc: bool = false
+    pub offset: u64 = 0
+    pub scroll_y: f32 = 0.0
+    pub first_column: u64 = 0
+    pub scroll_x: f32 = 0.0
+    pub error: Option<Error> = .None
+}
+
+pub fn page_request(s: State) -> Option<Request> {
+    if s.selected is .Some(i) {
+        if i < s.tables.len() {
+            return .Some(.Page { table: s.tables[i].clone(), order_by: s.order_by.clone(), desc: s.desc, offset: s.offset })
+        }
+    }
+    .None
+}
+
+pub fn update(mut s: State, move msg: Msg) -> Option<Request> {
+    match move msg {
+        .Host(x) => s.host = move x
+        .Port(x) => s.port = move x
+        .User(x) => s.user = move x
+        .Password(x) => s.password = move x
+        .PasswordAppend(x) => { if s.password_all { s.password = ""; s.password_all = false }; s.password.push(x) }
+        .PasswordBackspace => { if s.password_all { s.password = ""; s.password_all = false } else if !s.password.is_empty() { let end = s.password.floor_char_boundary(s.password.len() - 1); s.password = s.password[0..end].clone() } }
+        .PasswordSelectAll => s.password_all = true
+        .PasswordPaste => {}
+        .Database(x) => s.database = move x
+        .Filter(x) => s.filter = move x
+        .SqlEditor(event) => {
+            if event is .Focus { focused } { s.editor_focused = focused }
+            let out = s.editor.update(move event)
+            if out is .Submit && s.connected && !s.running && !s.editor.text.trim().is_empty() {
+                s.running = true
+                s.error = .None
+                s.sql_grid = .None
+                return .Some(.Sql(s.editor.text.clone()))
+            }
+        }
+        .Noop => {}
+        .Scroll(dy, max) => s.scroll_y = std.num.clamp(s.scroll_y + dy, 0.0, max)
+        .ScrollH(delta, max) => s.scroll_x = std.num.clamp(s.scroll_x + delta, 0.0, max)
+        .ScrollHTo(ratio, max) => s.scroll_x = std.num.clamp(ratio, 0.0, 1.0) * max
+        .ColumnsLeft => { if s.first_column > 0 { s.first_column -= 1 } }
+        .ColumnsRight => {
+            let shown = if s.sql_tab { s.sql_grid.clone() } else { s.grid.clone() }
+            if shown is .Some(g) { if s.first_column + 1 < g.columns.len() { s.first_column += 1 } }
+        }
+        .DataTab => { s.sql_tab = false; s.first_column = 0; s.scroll_x = 0.0 }
+        .SqlTab => { s.sql_tab = true; s.first_column = 0; s.scroll_x = 0.0 }
+        .Disconnect => {
+            s.generation += 1
+            s.connected = false
+            s.running = false
+            s.password = ""
+            s.tables.clear()
+            s.selected = .None
+            s.grid = .None
+            s.sql_grid = .None
+            s.error = .None
+        }
+        .Connect => {
+            if !s.running {
+                let p = std.num.parse_u64(s.port) ?? 0
+                if p == 0 || p > 65535 {
+                    s.error = .Some(Error { message: "Enter a valid port.", detail: "", hint: "" })
+                } else {
+                    let target = bgres.db.Target { host: s.host.clone(), port: p.to_u16(), user: s.user.clone(), password: s.password.clone(), database: s.database.clone() }
+                    let checked = try bgres.db.check_target(target)
+                    match checked {
+                        .Err(e) => s.error = .Some(Error { message: e.message.clone(), detail: e.detail.clone(), hint: e.hint.clone() })
+                        .Ok(_) => {
+                            s.running = true
+                            s.error = .None
+                            return .Some(.Connect { host: s.host.clone(), port: p.to_u16(), user: s.user.clone(), password: s.password.clone(), database: s.database.clone() })
+                        }
+                    }
+                }
+            }
+        }
+        .Tick => {}
+        .Refresh => { if s.connected && !s.running { s.running = true; s.error = .None; return .Some(.Refresh) } }
+        .Select(i) => {
+            if !s.running && i < s.tables.len() {
+                s.selected = .Some(i)
+                s.offset = 0
+                s.scroll_y = 0.0
+                s.first_column = 0
+                s.scroll_x = 0.0
+                s.order_by = .None
+                s.desc = false
+                s.running = true
+                s.error = .None
+                return page_request(s)
+            }
+        }
+        .Sort(name) => {
+            if !s.running && s.selected.is_some() {
+                if s.order_by is .Some(old) { s.desc = old == name && !s.desc } else { s.desc = false }
+                s.order_by = .Some(move name)
+                s.offset = 0
+                s.running = true
+                return page_request(s)
+            }
+        }
+        .Previous => { if !s.running && s.offset >= 100 { s.offset -= 100; s.running = true; return page_request(s) } }
+        .Next => { if !s.running && s.selected.is_some() { if s.grid is .Some(g) { if g.truncated { s.offset += 100; s.running = true; return page_request(s) } } } }
+        .Run => { if s.connected && !s.running && !s.editor.text.trim().is_empty() { s.running = true; s.error = .None; s.sql_grid = .None; return .Some(.Sql(s.editor.text.clone())) } }
+        .Response { generation, response } => {
+            if generation == s.generation && s.running {
+                s.running = false
+                match move response {
+                    .Connected(tables) => { s.connected = true; s.password = ""; s.tables = move tables }
+                    .Tables(tables) => { s.tables = move tables; s.selected = .None; s.grid = .None }
+                    .Page { columns, grid } => { s.columns = move columns; s.grid = .Some(move grid); s.scroll_y = 0.0 }
+                    .Sql { grid, tables } => {
+                        s.scroll_y = 0.0
+                        let changes_tables = grid.tag.starts_with("CREATE") || grid.tag.starts_with("ALTER") || grid.tag.starts_with("DROP")
+                        s.sql_grid = .Some(move grid)
+                        if changes_tables {
+                            let keep_schema = ""
+                            let keep_name = ""
+                            let had_selection = s.selected is .Some(ix) && ix < s.tables.len()
+                            if had_selection {
+                                let ix = s.selected ?? 0
+                                keep_schema = s.tables[ix].schema.clone()
+                                keep_name = s.tables[ix].name.clone()
+                            }
+                            s.tables = move tables
+                            let found: Option<u64> = .None
+                            if had_selection {
+                                for i in 0..s.tables.len() {
+                                    if s.tables[i].schema == keep_schema && s.tables[i].name == keep_name { found = .Some(i); break }
+                                }
+                            }
+                            if found is .Some(ix) {
+                                s.selected = .Some(ix)
+                            } else {
+                                s.selected = .None
+                                s.grid = .None
+                            }
+                        }
+                    }
+                    .Error(error) => s.error = .Some(move error)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn cell(value: Option<str>) -> str {
+    match value { .Some(x) => x.clone(), .None => "NULL" }
+}
+
+test "validation and stale response" {
+    let s = State { port: "0" }
+    assert update(mut s, .Connect).is_none()
+    assert s.error.is_some()
+    s.port = "5432"
+    assert update(mut s, .Connect).is_some()
+    let generation = s.generation
+    let _ = update(mut s, .Disconnect)
+    let _ = update(mut s, .Response { generation, response: .Connected([]) })
+    assert !s.connected
+    assert cell(.None) == "NULL"
+    assert cell(.Some("")) == ""
+}
+
+test "sort and paging" {
+    let s = State { connected: true, tables: [Table { schema: "public", name: "items", is_view: false, est_rows: 0 }] }
+    assert update(mut s, .Select(0)).is_some()
+    s.running = false
+    assert update(mut s, .Sort("id")).is_some()
+    assert !s.desc
+    s.running = false
+    assert update(mut s, .Sort("id")).is_some()
+    assert s.desc
+    s.running = false
+    s.offset = 100
+    assert update(mut s, .Previous).is_some()
+    assert s.offset == 0
+}
+
+test "next page requires more rows and errors preserve fields" {
+    let rows: Vec<Vec<Option<str>>> = []
+    for _ in 0..100 { rows.push([.Some("value")]) }
+    let s = State { connected: true, selected: .Some(0), tables: [Table { schema: "public", name: "items", is_view: false, est_rows: 100 }], grid: .Some(Grid { columns: ["value"], rows, tag: "SELECT", truncated: true, elapsed_ms: 1 }) }
+    assert update(mut s, .Next).is_some()
+    assert s.offset == 100
+    let _ = update(mut s, .Response { generation: 0, response: .Error(Error { message: "bad query", detail: "detail", hint: "hint" }) })
+    assert s.error is .Some(e) && e.detail == "detail" && e.hint == "hint"
+    assert !s.running
+}
+
+test "connect error retains credentials" {
+    let s = State { password: "secret" }
+    let _ = update(mut s, .Connect)
+    let _ = update(mut s, .Response { generation: 0, response: .Error(Error { message: "authentication failed", detail: "", hint: "" }) })
+    assert s.password == "secret"
+    assert s.user == "postgres"
+    assert !s.connected
+}
+
+test "horizontal movement and password replacement" {
+    let s = State { password: "old", connected: true, grid: .Some(Grid { columns: ["a", "b"], rows: [], tag: "", truncated: false, elapsed_ms: 0 }) }
+    let _ = update(mut s, .PasswordSelectAll)
+    let _ = update(mut s, .PasswordAppend("new"))
+    assert s.password == "new"
+    let _ = update(mut s, .ColumnsRight)
+    assert s.first_column == 1
+    let _ = update(mut s, .ColumnsRight)
+    assert s.first_column == 1
+    let _ = update(mut s, .ColumnsLeft)
+    assert s.first_column == 0
+}
+
+
+test "horizontal offset clamps and resets on a new table" {
+    let s = State { connected: true, tables: [Table { schema: "public", name: "items", is_view: false, est_rows: 0 }] }
+    let _ = update(mut s, .ScrollH(600.0, 200.0))
+    assert s.scroll_x == 200.0
+    let _ = update(mut s, .ScrollH(-300.0, 200.0))
+    assert s.scroll_x == 0.0
+    let _ = update(mut s, .ScrollHTo(0.5, 200.0))
+    assert s.scroll_x == 100.0
+    let _ = update(mut s, .Select(0))
+    assert s.scroll_x == 0.0
+}
+
+test "editor submit runs current SQL and prevents another query" {
+    let s = State { connected: true, sql_tab: true }
+    let geom = EditorGeom {}
+    let _ = update(mut s, .SqlEditor(.Text { text: "select 1", geom }))
+    let req = update(mut s, .SqlEditor(.Key { key: .Enter, mods: ui.Mods { cmd: true }, geom }))
+    assert req is .Some(.Sql(sql)) && sql == "select 1"
+    assert s.running
+    assert update(mut s, .Run).is_none()
+}
+
+test "SQL response keeps selection and data grid unless DDL changes tables" {
+    let old_grid = Grid { columns: ["id"], rows: [[.Some("7")]], tag: "SELECT 7", truncated: false, elapsed_ms: 1 }
+    let sql_grid = Grid { columns: ["value"], rows: [[.Some("1")]], tag: "SELECT 1", truncated: false, elapsed_ms: 1 }
+    let s = State {
+        connected: true
+        sql_tab: true
+        tables: [Table { schema: "public", name: "items", is_view: false, est_rows: 5 }]
+        selected: .Some(0)
+        grid: .Some(old_grid)
+        running: true
+    }
+    let _ = update(mut s, .Response { generation: 0, response: .Sql { grid: sql_grid, tables: [Table { schema: "public", name: "other", is_view: false, est_rows: 1 }] } })
+    assert s.selected == .Some(0)
+    assert s.grid is .Some(g) && g.tag == "SELECT 7"
+    assert s.tables.len() == 1 && s.tables[0].name == "items"
+    assert s.sql_grid is .Some(g) && g.tag == "SELECT 1"
+    assert !s.running
+
+    s.running = true
+    let ddl_grid = Grid { columns: [], rows: [], tag: "CREATE TABLE", truncated: false, elapsed_ms: 1 }
+    let _ = update(mut s, .Response { generation: 0, response: .Sql { grid: ddl_grid, tables: [Table { schema: "public", name: "other", is_view: false, est_rows: 1 }, Table { schema: "public", name: "items", is_view: false, est_rows: 5 }] } })
+    assert s.selected == .Some(1)
+    assert s.tables.len() == 2
+    assert s.grid is .Some(_)
+
+    s.running = true
+    let drop_grid = Grid { columns: [], rows: [], tag: "DROP TABLE items", truncated: false, elapsed_ms: 1 }
+    let _ = update(mut s, .Response { generation: 0, response: .Sql { grid: drop_grid, tables: [Table { schema: "public", name: "other", is_view: false, est_rows: 1 }] } })
+    assert s.selected is .None
+    assert s.grid is .None
+}
+
+test "starting SQL clears its previous result and keeps data through errors" {
+    let s = State {
+        connected: true
+        sql_tab: true
+        editor: Editor.new("select broken")
+        grid: .Some(Grid { columns: ["id"], rows: [[.Some("7")]], tag: "SELECT 1", truncated: false, elapsed_ms: 1 })
+        sql_grid: .Some(Grid { columns: [], rows: [], tag: "UPDATE 1", truncated: false, elapsed_ms: 5 })
+    }
+    assert update(mut s, .Run).is_some()
+    assert s.sql_grid.is_none()
+    assert s.grid is .Some(g) && g.tag == "SELECT 1"
+    let _ = update(mut s, .Response { generation: 0, response: .Error(Error { message: "bad query", detail: "", hint: "" }) })
+    assert s.error.is_some() && s.sql_grid.is_none()
+    assert s.grid is .Some(g) && g.tag == "SELECT 1"
+    s.sql_grid = .Some(Grid { columns: [], rows: [], tag: "CREATE TABLE", truncated: false, elapsed_ms: 1 })
+    let geom = EditorGeom {}
+    assert update(mut s, .SqlEditor(.Key { key: .Enter, mods: ui.Mods { cmd: true }, geom })).is_some()
+    assert s.sql_grid.is_none()
+    assert s.grid is .Some(g) && g.tag == "SELECT 1"
+}

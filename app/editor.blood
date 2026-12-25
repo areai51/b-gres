@@ -1,0 +1,780 @@
+namespace bgres.app
+
+/// Geometry shared by the editor model and its view. Text advances one scalar cell per glyph.
+pub const LINE_H: f32 = 22.0
+pub const PAD_X: f32 = 12.0
+pub const PAD_Y: f32 = 8.0
+pub const GUTTER_W: f32 = 40.0
+pub const TEXT_X: f32 = 52.0
+pub const UNDO_CAP: u64 = 200u64
+pub const CELL_FALLBACK: f32 = 9.0
+
+/// Viewport geometry carried by input messages so `Editor.update` stays pure.
+@derive(Copy, Eq, Show)
+pub struct EditorGeom {
+    pub cell_w: f32 = CELL_FALLBACK
+    pub width: f32 = 640.0
+    pub height: f32 = 200.0
+}
+
+pub enum EditorOut {
+    None
+    Copy(str)
+    Paste
+    Submit
+}
+
+pub enum EditorMsg {
+    Text { pub text: str, pub geom: EditorGeom }
+    Key { pub key: ui.KeyIn, pub mods: ui.Mods, pub geom: EditorGeom }
+    Click { pub x: f32, pub y: f32, pub clicks: u32, pub shift: bool, pub cell_w: f32 }
+    Drag { pub x: f32, pub y: f32, pub cell_w: f32 }
+    Release
+    Wheel { pub dx: f32, pub dy: f32, pub geom: EditorGeom }
+    Focus { pub focused: bool }
+}
+
+priv struct Snapshot {
+    text: str
+    anchor: u64
+    caret: u64
+}
+
+pub struct Editor {
+    pub text: str
+    pub anchor: u64
+    pub caret: u64
+    pub scroll_x: f32
+    pub scroll_y: f32
+    priv undo: Vec<Snapshot> = []
+    priv redo: Vec<Snapshot> = []
+    priv grouping: bool = false
+    priv goal_col: u64 = 0u64
+    priv goal_valid: bool = false
+    priv dragging: bool = false
+    priv focused: bool = false
+}
+
+// ---- UTF-8 and line helpers -------------------------------------------------
+
+priv fn normalize_crlf(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0u64
+    let cr = false
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        at += c.len
+        if c.c == '\n' && cr {
+            cr = false
+            continue
+        }
+        if c.c == '\r' {
+            cr = true
+            out.push("\n")
+            continue
+        }
+        cr = false
+        out.push_char(c.c)
+    }
+    move out
+}
+
+priv fn snap_pos(s: str, pos: u64) -> u64 {
+    let n = if pos > s.len() { s.len() } else { pos }
+    s.floor_char_boundary(n)
+}
+
+priv fn char_step(b: [u8], at: u64, limit: u64) -> u64 {
+    if at >= limit { return 0u64 }
+    let c = b[at]
+    let n: u64 = if c < 0x80u8 { 1u64 } else if c < 0xE0u8 { 2u64 } else if c < 0xF0u8 { 3u64 } else { 4u64 }
+    let left = limit - at
+    if n > left { left } else { n }
+}
+
+priv fn line_count(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 1u64
+    for i in 0..s.len() {
+        if b[i] == 10u8 { n += 1u64 }
+    }
+    n
+}
+
+priv fn line_start(s: str, pos: u64) -> u64 {
+    let b: [u8] = s
+    let p = snap_pos(s, pos)
+    let i = p
+    while i > 0u64 && b[i - 1u64] != 10u8 {
+        i -= 1u64
+    }
+    i
+}
+
+priv fn line_end(s: str, pos: u64) -> u64 {
+    let b: [u8] = s
+    let p = snap_pos(s, pos)
+    let i = p
+    while i < s.len() && b[i] != 10u8 {
+        i += 1u64
+    }
+    i
+}
+
+priv fn line_index(s: str, pos: u64) -> u64 {
+    let b: [u8] = s
+    let p = snap_pos(s, pos)
+    let n: u64 = 0u64
+    for i in 0..p {
+        if b[i] == 10u8 { n += 1u64 }
+    }
+    n
+}
+
+priv fn line_bounds(s: str, line: u64) -> (u64, u64) {
+    let b: [u8] = s
+    let n = s.len()
+    let idx: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n && idx < line {
+        if b[i] == 10u8 {
+            idx += 1u64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let end = start
+    while end < n && b[end] != 10u8 {
+        end += 1u64
+    }
+    (start, end)
+}
+
+/// Scalar cells in `s[start..pos]`.
+priv fn col_chars(s: str, start: u64, pos: u64) -> u64 {
+    let b: [u8] = s
+    let limit = if pos > s.len() { s.len() } else { pos }
+    let p = start
+    let n: u64 = 0u64
+    while p < limit {
+        let step = char_step(b, p, limit)
+        if step == 0u64 { break }
+        p += step
+        n += 1u64
+    }
+    n
+}
+
+priv fn range_chars(s: str, start: u64, end: u64) -> u64 {
+    col_chars(s, start, end)
+}
+
+priv fn advance_chars(s: str, start: u64, end: u64, count: u64) -> u64 {
+    let b: [u8] = s
+    let p = start
+    let n: u64 = 0u64
+    while p < end && n < count {
+        let step = char_step(b, p, end)
+        if step == 0u64 { break }
+        p += step
+        n += 1u64
+    }
+    p
+}
+
+priv fn offset_at_col(s: str, line: u64, col: u64) -> u64 {
+    let (ls, le) = line_bounds(s, line)
+    advance_chars(s, ls, le, col)
+}
+
+priv fn selected_text(e: Editor) -> str {
+    let lo = std.num.min(e.anchor, e.caret)
+    let hi = std.num.max(e.anchor, e.caret)
+    if hi <= lo || hi > e.text.len() { return "" }
+    e.text[lo..hi].clone()
+}
+
+priv fn is_typing_text(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let c = std.text.decode_char(s, 0u64)
+    if c.len != s.len() { return false }
+    c.c != '\n' && c.c != '\r'
+}
+
+priv fn clamp_scroll(mut e: Editor, geom: EditorGeom, snap_up: bool) {
+    let cell_w = if geom.cell_w > 0.0 && std.f32.is_finite(geom.cell_w) { geom.cell_w } else { CELL_FALLBACK }
+    let vw = if geom.width > 0.0 { geom.width } else { 0.0 }
+    let vh = if geom.height > 0.0 { geom.height } else { 0.0 }
+    let lines = line_count(e.text)
+    let content_h = PAD_Y * 2.0 + lines.to_f32() * LINE_H
+    let max_y = content_h - vh
+    let top = if max_y > 0.0 { max_y } else { 0.0 }
+    if !std.f32.is_finite(e.scroll_y) || e.scroll_y < 0.0 { e.scroll_y = 0.0 }
+    if e.scroll_y > top { e.scroll_y = top }
+    if top > 0.0 && e.scroll_y > 0.0 && e.scroll_y < top {
+        let q = (e.scroll_y / LINE_H).to_u64().to_f32()
+        let down = q * LINE_H
+        let up = down + LINE_H
+        let snapped = if snap_up {
+            if up < top { up } else { top }
+        } else {
+            if up > top { top } else { down }
+        }
+        e.scroll_y = snapped
+    }
+    let max_cols: u64 = 0u64
+    let l: u64 = 0u64
+    while l < lines {
+        let (ls, le) = line_bounds(e.text, l)
+        let cols = range_chars(e.text, ls, le)
+        if cols > max_cols { max_cols = cols }
+        l += 1u64
+    }
+    let content_w = TEXT_X + max_cols.to_f32() * cell_w + PAD_X
+    let max_x = content_w - vw
+    if !std.f32.is_finite(e.scroll_x) || e.scroll_x < 0.0 { e.scroll_x = 0.0 }
+    if e.scroll_x > max_x { e.scroll_x = if max_x > 0.0 { max_x } else { 0.0 } }
+}
+
+priv fn keep_caret_in_view(mut e: Editor, geom: EditorGeom) {
+    let cell_w = if geom.cell_w > 0.0 && std.f32.is_finite(geom.cell_w) { geom.cell_w } else { CELL_FALLBACK }
+    let vw = if geom.width > 0.0 { geom.width } else { 0.0 }
+    let vh = if geom.height > 0.0 { geom.height } else { 0.0 }
+    let caret = snap_pos(e.text, e.caret)
+    let line = line_index(e.text, caret)
+    let ls = line_start(e.text, caret)
+    let col = col_chars(e.text, ls, caret)
+    let caret_x = TEXT_X + col.to_f32() * cell_w
+    let right_edge = vw - PAD_X
+    if caret_x - e.scroll_x > right_edge {
+        e.scroll_x = caret_x - right_edge
+    }
+    if caret_x - e.scroll_x < TEXT_X {
+        e.scroll_x = caret_x - TEXT_X
+    }
+    let top = PAD_Y + line.to_f32() * LINE_H
+    if top - e.scroll_y < PAD_Y {
+        e.scroll_y = top - PAD_Y
+    }
+    if top + LINE_H - e.scroll_y > vh - PAD_Y {
+        e.scroll_y = top + LINE_H - (vh - PAD_Y)
+    }
+    clamp_scroll(mut e, geom, true)
+}
+
+// ---- Editor state -----------------------------------------------------------
+
+pub fn Editor.new(text: str) -> Editor {
+    let pos0 = snap_pos(text, text.len())
+    let e = Editor { text: text.clone(), anchor: pos0, caret: pos0, scroll_x: 0.0, scroll_y: 0.0 }
+    e
+}
+
+priv fn push_undo_capped(mut e: Editor, move snap: Snapshot) {
+    e.undo.push(move snap)
+    if e.undo.len() > UNDO_CAP {
+        let _ = try {
+            let _ = e.undo.remove(0u64)?
+            true
+        } catch {
+            std.NotFound {} => false
+        }
+    }
+}
+
+priv fn push_snapshot(mut e: Editor) {
+    let snap = Snapshot { text: e.text.clone(), anchor: e.anchor, caret: e.caret }
+    e.redo.clear()
+    push_undo_capped(mut e, move snap)
+}
+
+priv fn insert_impl(mut e: Editor, s: str, typing: bool) {
+    if s.len() == 0u64 { return }
+    let lo = snap_pos(e.text, std.num.min(e.anchor, e.caret))
+    let hi = snap_pos(e.text, std.num.max(e.anchor, e.caret))
+    let coalesce = typing && e.grouping && e.undo.len() > 0u64 && lo == hi
+    if coalesce {
+        e.redo.clear()
+    } else {
+        push_snapshot(mut e)
+    }
+    let out: str = ""
+    out.push(e.text[0..lo])
+    out.push(s)
+    out.push(e.text[hi..e.text.len()])
+    e.text = move out
+    e.caret = lo + s.len
+    e.anchor = e.caret
+    e.goal_valid = false
+    e.grouping = typing
+}
+
+/// Paste `text` at the caret (or over the selection); CRLF and lone CR become LF.
+pub fn Editor.insert(mut e: Editor, text: str) {
+    let norm = normalize_crlf(text)
+    insert_impl(mut e, norm, false)
+}
+
+priv fn delete_span(mut e: Editor, lo: u64, hi: u64) {
+    let a = snap_pos(e.text, lo)
+    let b = snap_pos(e.text, hi)
+    if b <= a { return }
+    push_snapshot(mut e)
+    let out: str = ""
+    out.push(e.text[0..a])
+    out.push(e.text[b..e.text.len()])
+    e.text = move out
+    e.anchor = a
+    e.caret = a
+    e.goal_valid = false
+    e.grouping = false
+}
+
+priv fn delete_dir(mut e: Editor, unit: ui.CaretUnit, right: bool) {
+    let lo = std.num.min(e.anchor, e.caret)
+    let hi = std.num.max(e.anchor, e.caret)
+    if hi > lo {
+        delete_span(mut e, lo, hi)
+        return
+    }
+    let from = snap_pos(e.text, e.caret)
+    let target = match unit {
+        ui.CaretUnit.Line => if right { line_end(e.text, from) } else { line_start(e.text, from) }
+        _ => {
+            let b: [u8] = e.text
+            ui.edit_step(b, 0u64, e.text.len(), from, right, unit)
+        }
+    }
+    if right {
+        if target > from { delete_span(mut e, from, target) }
+    } else {
+        if from > target { delete_span(mut e, target, from) }
+    }
+}
+
+priv fn apply_move(mut e: Editor, unit: ui.CaretUnit, right: bool, extend: bool) {
+    let lo = std.num.min(e.anchor, e.caret)
+    let hi = std.num.max(e.anchor, e.caret)
+    e.grouping = false
+    e.goal_valid = false
+    if !extend && hi > lo {
+        let t = if right { hi } else { lo }
+        e.anchor = t
+        e.caret = t
+        return
+    }
+    let from = snap_pos(e.text, e.caret)
+    let target = match unit {
+        ui.CaretUnit.Line => if right { line_end(e.text, from) } else { line_start(e.text, from) }
+        _ => {
+            let b: [u8] = e.text
+            ui.edit_step(b, 0u64, e.text.len(), from, right, unit)
+        }
+    }
+    if extend {
+        e.caret = target
+    } else {
+        e.anchor = target
+        e.caret = target
+    }
+}
+
+priv fn move_vertical(mut e: Editor, down: bool, extend: bool) {
+    let caret = snap_pos(e.text, e.caret)
+    let line = line_index(e.text, caret)
+    if !e.goal_valid {
+        let ls = line_start(e.text, caret)
+        e.goal_col = col_chars(e.text, ls, caret)
+        e.goal_valid = true
+    }
+    let lines = line_count(e.text)
+    let target_line = if down {
+        if line + 1u64 < lines { line + 1u64 } else { line }
+    } else {
+        if line > 0u64 { line - 1u64 } else { line }
+    }
+    let target = offset_at_col(e.text, target_line, e.goal_col)
+    e.grouping = false
+    if extend {
+        e.caret = target
+    } else {
+        e.anchor = target
+        e.caret = target
+    }
+}
+
+priv fn do_undo(mut e: Editor) {
+    let .Some(snap) = e.undo.try_pop() else {
+        e.grouping = false
+        return
+    }
+    let cur = Snapshot { text: e.text.clone(), anchor: e.anchor, caret: e.caret }
+    e.redo.push(move cur)
+    let Snapshot { text, anchor, caret } = move snap
+    e.text = move text
+    let n = e.text.len()
+    let pos = snap_pos(e.text, caret)
+    let anc = snap_pos(e.text, anchor)
+    let _ = n
+    e.anchor = anc
+    e.caret = pos
+    e.goal_valid = false
+    e.grouping = false
+}
+
+priv fn do_redo(mut e: Editor) {
+    let .Some(snap) = e.redo.try_pop() else {
+        e.grouping = false
+        return
+    }
+    let cur = Snapshot { text: e.text.clone(), anchor: e.anchor, caret: e.caret }
+    push_undo_capped(mut e, move cur)
+    let Snapshot { text, anchor, caret } = move snap
+    e.text = move text
+    let pos = snap_pos(e.text, caret)
+    let anc = snap_pos(e.text, anchor)
+    e.anchor = anc
+    e.caret = pos
+    e.goal_valid = false
+    e.grouping = false
+}
+
+priv fn offset_at_point(e: Editor, x: f32, y: f32, cell_w_in: f32) -> u64 {
+    let cell_w = if cell_w_in > 0.0 && std.f32.is_finite(cell_w_in) { cell_w_in } else { CELL_FALLBACK }
+    let lines = line_count(e.text)
+    let lf = (y - PAD_Y + e.scroll_y) / LINE_H
+    let line = if !std.f32.is_finite(lf) || lf <= 0.0 {
+        0u64
+    } else {
+        let li = lf.to_u64()
+        if li >= lines { lines - 1u64 } else { li }
+    }
+    let cf = (x - TEXT_X + e.scroll_x) / cell_w
+    let col = if !std.f32.is_finite(cf) || cf <= 0.0 {
+        0u64
+    } else {
+        (cf + 0.5).to_u64()
+    }
+    let (ls, le) = line_bounds(e.text, line)
+    let max_col = range_chars(e.text, ls, le)
+    let clamped = if col > max_col { max_col } else { col }
+    advance_chars(e.text, ls, le, clamped)
+}
+
+priv fn Editor.handle_click(mut e: Editor, x: f32, y: f32, clicks: u32, shift: bool, cell_w: f32) {
+    let off = offset_at_point(e, x, y, cell_w)
+    e.grouping = false
+    e.goal_valid = false
+    e.dragging = true
+    if clicks >= 2u32 {
+        let ls = line_start(e.text, off)
+        let le = line_end(e.text, off)
+        let b: [u8] = e.text
+        let (lo, hi) = ui.edit_run(b, ls, le - ls, off - ls)
+        e.anchor = ls + lo
+        e.caret = ls + hi
+        return
+    }
+    if shift {
+        e.caret = off
+    } else {
+        e.anchor = off
+        e.caret = off
+    }
+}
+
+priv fn Editor.handle_drag(mut e: Editor, x: f32, y: f32, cell_w: f32) {
+    if !e.dragging { return }
+    let off = offset_at_point(e, x, y, cell_w)
+    e.caret = off
+    e.goal_valid = false
+    e.grouping = false
+}
+
+priv fn Editor.handle_key(mut e: Editor, key: ui.KeyIn, mods: ui.Mods) -> EditorOut {
+    if mods.cmd && key is ui.KeyIn.Enter {
+        return EditorOut.Submit
+    }
+    if key is ui.KeyIn.Up || key is ui.KeyIn.Down {
+        let up = key is ui.KeyIn.Up
+        if mods.cmd {
+            let t = if up { 0u64 } else { e.text.len() }
+            if mods.shift {
+                e.caret = t
+            } else {
+                e.anchor = t
+                e.caret = t
+            }
+            e.goal_valid = false
+            e.grouping = false
+        } else {
+            move_vertical(mut e, !up, mods.shift)
+        }
+        return EditorOut.None
+    }
+    if key is ui.KeyIn.Enter {
+        if !mods.cmd && !mods.ctrl && !mods.opt {
+            insert_impl(mut e, "\n", false)
+        }
+        return EditorOut.None
+    }
+    if key is ui.KeyIn.Tab {
+        if !mods.cmd && !mods.ctrl && !mods.opt {
+            insert_impl(mut e, "  ", false)
+        }
+        return EditorOut.None
+    }
+    if key is ui.KeyIn.Space {
+        if !mods.cmd && !mods.ctrl && !mods.opt {
+            insert_impl(mut e, " ", true)
+        }
+        return EditorOut.None
+    }
+    let ek = ui.edit_key(key, mods)
+    match ek {
+        ui.EditKey.Move { unit, right, extend } => apply_move(mut e, unit, right, extend)
+        ui.EditKey.Delete { unit, right } => delete_dir(mut e, unit, right)
+        ui.EditKey.SelectAll => {
+            e.anchor = 0u64
+            e.caret = e.text.len()
+            e.goal_valid = false
+            e.grouping = false
+        }
+        ui.EditKey.Copy => {
+            let s = selected_text(e)
+            if s.len() > 0u64 { return EditorOut.Copy(move s) }
+        }
+        ui.EditKey.Cut => {
+            let s = selected_text(e)
+            if s.len() > 0u64 {
+                let lo = std.num.min(e.anchor, e.caret)
+                let hi = std.num.max(e.anchor, e.caret)
+                delete_span(mut e, lo, hi)
+                return EditorOut.Copy(move s)
+            }
+        }
+        ui.EditKey.Paste => return EditorOut.Paste
+        ui.EditKey.Undo => do_undo(mut e)
+        ui.EditKey.Redo => do_redo(mut e)
+        ui.EditKey.Pass => match key {
+            ui.KeyIn.Char { ch } => {
+                if !mods.cmd && !mods.ctrl && !mods.opt {
+                    let s = std.text.from_scalar(ch)
+                    insert_impl(mut e, s, true)
+                }
+            }
+            _ => ()
+        }
+    }
+    EditorOut.None
+}
+
+pub fn Editor.update(mut e: Editor, move m: EditorMsg) -> EditorOut {
+    match m {
+        EditorMsg.Text { text, geom } => {
+            let norm = normalize_crlf(text)
+            let typing = e.anchor == e.caret && is_typing_text(norm)
+            insert_impl(mut e, norm, typing)
+            keep_caret_in_view(mut e, geom)
+            EditorOut.None
+        }
+        EditorMsg.Key { key, mods, geom } => {
+            let out = e.handle_key(key, mods)
+            keep_caret_in_view(mut e, geom)
+            move out
+        }
+        EditorMsg.Click { x, y, clicks, shift, cell_w } => {
+            e.handle_click(x, y, clicks, shift, cell_w)
+            EditorOut.None
+        }
+        EditorMsg.Drag { x, y, cell_w } => {
+            e.handle_drag(x, y, cell_w)
+            EditorOut.None
+        }
+        EditorMsg.Release => {
+            e.dragging = false
+            EditorOut.None
+        }
+        EditorMsg.Wheel { dx, dy, geom } => {
+            if std.f32.is_finite(dx) { e.scroll_x += dx }
+            if std.f32.is_finite(dy) { e.scroll_y += dy }
+            clamp_scroll(mut e, geom, false)
+            EditorOut.None
+        }
+        EditorMsg.Focus { focused } => {
+            e.focused = focused
+            if !focused { e.dragging = false }
+            EditorOut.None
+        }
+    }
+}
+
+// ---- View -------------------------------------------------------------------
+
+priv fn first_visible(scroll_y: f32) -> u64 {
+    if !(scroll_y > 0.0) || !std.f32.is_finite(scroll_y) { return 0u64 }
+    let q = scroll_y / LINE_H
+    let n = q.to_u64()
+    if n.to_f32() < q { n + 1u64 } else { n }
+}
+
+priv fn visible_skip(scroll_x: f32, cell_w: f32) -> u64 {
+    if !(scroll_x > 0.0) || !std.f32.is_finite(scroll_x) || !(cell_w > 0.0) { return 0u64 }
+    (scroll_x / cell_w).to_u64()
+}
+
+priv fn paint_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    if !(w > 0.0) || !(h > 0.0) { return }
+    let a = ui.canvas.Pt.new(x, y)
+    let b = ui.canvas.Pt.new(x + w, y)
+    let d = ui.canvas.Pt.new(x + w, y + h)
+    let e = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(a, b, d, ink, 0u32)
+    c.tri_solid(a, d, e, ink, 0u32)
+}
+
+pub fn editor_view<Msg>(mut v: ui.View<Msg>, key: str, e: Editor, height: f32, send: |EditorMsg| -> Msg) {
+    let vw = v.width()
+    let vh = height
+    let font = ui.Font.sized(16.0, ui.FACE_MONO)
+    let num_font = ui.Font.aligned(14.0, ui.FACE_MONO, .Right)
+    let measured = v.measure_text("M", font)
+    let cell_w = if measured > 0.0 && std.f32.is_finite(measured) { measured } else { CELL_FALLBACK }
+    let geom = EditorGeom { cell_w, width: vw, height: vh }
+    let root_st = v.style(ui.Style { bg: .Some(theme.surface()), border_w: 1.0, border: .Some(theme.border()), radius: 8.0, clip_children: true })
+    v.stack(key, ui.Box { style: root_st, w: .Fill, h: .Fixed { pt: vh } }) { mut v =>
+        let root_node = (v.node_count() - 1u64).to_u32()
+        let label = "SQL editor"
+        let label_at = v.decl.bytes.len().to_u32()
+        std.buf.push_str(mut v.decl.bytes.items, label)
+        let value_at = v.decl.bytes.len().to_u32()
+        std.buf.push_str(mut v.decl.bytes.items, e.text)
+        let value_len = e.text.len().to_u32()
+        v.decl.marks.push(ui.engine.Mark {
+            node: root_node
+            multiline_field: true
+            field_label: .Some((label_at, label.len().to_u32()))
+            flags: 0u8
+            value_at: if value_len > 0u32 { value_at } else { 0u32 }
+            value_len
+        })
+        let sel_ink = ui.Color.with_alpha(theme.accent(), 0.35)
+        let caret_ink = theme.accent()
+        let show_caret = e.focused
+        let text_empty = e.text.len() == 0u64
+        let anchor = e.anchor
+        let caret = e.caret
+        v.canvas_static("paint", ui.Size { w: vw, h: vh }, |mut c| {
+            let lines = line_count(e.text)
+            let first = first_visible(e.scroll_y)
+            let clip_l = TEXT_X
+            let clip_r = vw - PAD_X
+            let lo = std.num.min(anchor, caret)
+            let hi = std.num.max(anchor, caret)
+            let line = first
+            while line < lines {
+                let top = PAD_Y + line.to_f32() * LINE_H - e.scroll_y
+                if top >= vh { break }
+                if hi > lo {
+                    let (ls, le) = line_bounds(e.text, line)
+                    if hi > ls {
+                        let s_off = if lo > ls { lo } else { ls }
+                        if s_off <= le {
+                            let e_off = if hi < le { hi } else { le }
+                            let b: [u8] = e.text
+                            let _ = b
+                            let sc = col_chars(e.text, ls, s_off)
+                            let ec = col_chars(e.text, ls, e_off)
+                            if hi > le { ec += 1u64 }
+                            if ec > sc && clip_r > clip_l {
+                                let x0 = TEXT_X + sc.to_f32() * cell_w - e.scroll_x
+                                let x1 = TEXT_X + ec.to_f32() * cell_w - e.scroll_x
+                                let xa = if x0 > clip_l { x0 } else { clip_l }
+                                let xb = if x1 < clip_r { x1 } else { clip_r }
+                                if xb > xa { paint_rect(mut c, xa, top, xb - xa, LINE_H, sel_ink) }
+                            }
+                        }
+                    }
+                }
+                line += 1u64
+            }
+            if show_caret {
+                let cline = line_index(e.text, caret)
+                let cls = line_start(e.text, caret)
+                let ccol = col_chars(e.text, cls, caret)
+                let top = PAD_Y + cline.to_f32() * LINE_H - e.scroll_y
+                let x = TEXT_X + ccol.to_f32() * cell_w - e.scroll_x
+                if top + LINE_H > 0.0 && top < vh && x >= clip_l - 2.0 && x <= clip_r + 2.0 {
+                    paint_rect(mut c, x - 1.0, top + 2.0, 2.0, LINE_H - 4.0, caret_ink)
+                }
+            }
+        })
+        let lines = line_count(e.text)
+        let first = first_visible(e.scroll_y)
+        let line = first
+        while line < lines {
+            let top = PAD_Y + line.to_f32() * LINE_H - e.scroll_y
+            if top >= vh { break }
+            let num = line + 1u64
+            let num_text = "${num}"
+            let num_st = v.style(ui.Style {
+                color: .Some(theme.muted())
+                font: num_font
+                text_align: .Some(.Right)
+                pad: ui.Insets { left: PAD_X, top, right: 0.0, bottom: 0.0 }
+            })
+            let lk = "ln${line}"
+            v.text_box(lk, num_text, ui.Sizing.Fixed { pt: GUTTER_W }, ui.Sizing.Fixed { pt: top + LINE_H }, num_st)
+            if !text_empty {
+                let (ls, le) = line_bounds(e.text, line)
+                let cols = range_chars(e.text, ls, le)
+                let skip = visible_skip(e.scroll_x, cell_w)
+                if skip < cols {
+                    let off = advance_chars(e.text, ls, le, skip)
+                    let visible = e.text[off..le].clone()
+                    let left = TEXT_X + skip.to_f32() * cell_w - e.scroll_x
+                    let tx_st = v.style(ui.Style {
+                        color: .Some(theme.text())
+                        font
+                        pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 }
+                    })
+                    let tk = "tx${line}"
+                    v.text_box(tk, visible, ui.Sizing.Fixed { pt: vw }, ui.Sizing.Fixed { pt: top + LINE_H }, tx_st)
+                }
+            }
+            line += 1u64
+        }
+        if text_empty {
+            let ph_st = v.style(ui.Style {
+                color: .Some(theme.muted())
+                font
+                pad: ui.Insets { left: TEXT_X, top: PAD_Y, right: 0.0, bottom: 0.0 }
+            })
+            v.text_box("placeholder", "Enter SQL...", ui.Sizing.Fixed { pt: vw }, ui.Sizing.Fixed { pt: PAD_Y + LINE_H }, ph_st)
+        }
+    }
+    v.on_input(|move ev| -> ui.Reply<Msg> {
+        match ev.kind {
+            ui.InputKind.Down { button: ui.Button.Left, clicks } => {
+                ui.Reply.Send(send(EditorMsg.Click { x: ev.x, y: ev.y, clicks, shift: ev.mods.shift, cell_w }))
+            }
+            ui.InputKind.Move => {
+                ui.Reply.Send(send(EditorMsg.Drag { x: ev.x, y: ev.y, cell_w }))
+            }
+            ui.InputKind.Up { .. } => ui.Reply.Send(send(EditorMsg.Release)),
+            ui.InputKind.Wheel { dx, dy, .. } => {
+                ui.Reply.Send(send(EditorMsg.Wheel { dx, dy, geom }))
+            }
+            ui.InputKind.Key { key: pressed, .. } => {
+                ui.Reply.Send(send(EditorMsg.Key { key: pressed, mods: ev.mods, geom }))
+            }
+            ui.InputKind.Text { text } => {
+                ui.Reply.Send(send(EditorMsg.Text { text: text.clone(), geom }))
+            }
+            ui.InputKind.Focus => ui.Reply.Send(send(EditorMsg.Focus { focused: true })),
+            ui.InputKind.Blur => ui.Reply.Send(send(EditorMsg.Focus { focused: false })),
+            _ => ui.Reply.Pass
+        }
+    })
+}

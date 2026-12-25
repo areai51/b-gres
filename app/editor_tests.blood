@@ -1,0 +1,493 @@
+namespace bgres.app
+
+// ---- Pure update tests ------------------------------------------------------
+
+priv fn g() -> EditorGeom { EditorGeom { cell_w: 7.0, width: 320.0, height: 200.0 } }
+
+priv fn out_tag(o: EditorOut) -> u8 {
+    match o {
+        EditorOut.None => 0u8
+        EditorOut.Copy(_) => 1u8
+        EditorOut.Paste => 2u8
+        EditorOut.Submit => 3u8
+    }
+}
+
+priv fn copy_of(o: EditorOut) -> str {
+    match o {
+        EditorOut.Copy(s) => s.clone()
+        _ => ""
+    }
+}
+
+priv fn send_text(mut e: Editor, text: str, geom: EditorGeom) -> EditorOut {
+    Editor.update(mut e, EditorMsg.Text { text: text.clone(), geom })
+}
+
+priv fn kp(mut e: Editor, key: ui.KeyIn, mods: ui.Mods, geom: EditorGeom) -> EditorOut {
+    Editor.update(mut e, EditorMsg.Key { key, mods, geom })
+}
+
+priv fn typ(mut e: Editor, s: str) -> EditorOut { send_text(mut e, s, g()) }
+
+priv fn keyp(mut e: Editor, key: ui.KeyIn, mods: ui.Mods) -> EditorOut { kp(mut e, key, mods, g()) }
+
+priv fn click_at(mut e: Editor, x: f32, y: f32, clicks: u32, shift: bool) -> EditorOut {
+    Editor.update(mut e, EditorMsg.Click { x, y, clicks, shift, cell_w: 7.0 })
+}
+
+priv fn drag_to(mut e: Editor, x: f32, y: f32) -> EditorOut {
+    Editor.update(mut e, EditorMsg.Drag { x, y, cell_w: 7.0 })
+}
+
+priv fn x_at(k: u64) -> f32 { TEXT_X + k.to_f32() * 7.0 + 1.0 }
+priv fn y_line(l: u64) -> f32 { PAD_Y + l.to_f32() * LINE_H + 11.0 }
+
+test "typing, space, enter, tab and paste normalization" {
+    let e = Editor.new("")
+    assert out_tag(typ(mut e, "select")) == 0u8
+    assert e.text == "select" && e.caret == 6u64 && e.anchor == 6u64
+    assert out_tag(keyp(mut e, .Space, ui.Mods {})) == 0u8
+    assert e.text == "select " && e.caret == 7u64
+    assert out_tag(typ(mut e, "1")) == 0u8
+    assert e.text == "select 1" && e.caret == 8u64
+    assert out_tag(keyp(mut e, .Enter, ui.Mods {})) == 0u8
+    assert e.text == "select 1\n" && e.caret == 9u64
+    assert out_tag(keyp(mut e, .Tab, ui.Mods {})) == 0u8
+    assert e.text == "select 1\n  " && e.caret == 11u64
+    assert out_tag(typ(mut e, "x")) == 0u8
+    assert e.text == "select 1\n  x" && e.caret == 12u64
+
+    let p = Editor.new("ab")
+    Editor.insert(mut p, "x\r\ny\rz")
+    assert p.text == "abx\ny\nz" && p.caret == 7u64 && p.anchor == 7u64
+    p.anchor = 0u64
+    p.caret = 2u64
+    Editor.insert(mut p, "Z")
+    assert p.text == "Zx\ny\nz" && p.caret == 1u64 && p.anchor == 1u64
+
+    let e2 = Editor.new("old")
+    e2.anchor = 0u64
+    e2.caret = 3u64
+    assert out_tag(typ(mut e2, "new\r\n")) == 0u8
+    assert e2.text == "new\n" && e2.caret == 4u64
+}
+
+test "backspace, delete, selection deletion and word deletion" {
+    let e = Editor.new("abc")
+    assert out_tag(keyp(mut e, .Backspace, ui.Mods {})) == 0u8
+    assert e.text == "ab" && e.caret == 2u64
+    assert out_tag(keyp(mut e, .Delete, ui.Mods {})) == 0u8
+    assert e.text == "ab" && e.caret == 2u64
+    assert out_tag(keyp(mut e, .Home, ui.Mods {})) == 0u8
+    assert e.caret == 0u64
+    assert out_tag(keyp(mut e, .Delete, ui.Mods {})) == 0u8
+    assert e.text == "b" && e.caret == 0u64
+    assert out_tag(keyp(mut e, .Backspace, ui.Mods {})) == 0u8
+    assert e.text == "b" && e.caret == 0u64
+    assert out_tag(keyp(mut e, .End, ui.Mods {})) == 0u8
+    assert out_tag(keyp(mut e, .Left, ui.Mods { shift: true })) == 0u8
+    assert e.anchor == 1u64 && e.caret == 0u64
+    assert out_tag(keyp(mut e, .Backspace, ui.Mods {})) == 0u8
+    assert e.text == "" && e.caret == 0u64 && e.anchor == 0u64
+
+    let s = Editor.new("abcdef")
+    s.anchor = 1u64
+    s.caret = 4u64
+    assert out_tag(keyp(mut s, .Backspace, ui.Mods {})) == 0u8
+    assert s.text == "aef" && s.anchor == 1u64 && s.caret == 1u64
+    assert out_tag(keyp(mut s, .Delete, ui.Mods {})) == 0u8
+    assert s.text == "af" && s.caret == 1u64
+
+    let w = Editor.new("hello big world")
+    assert out_tag(keyp(mut w, .Backspace, ui.Mods { opt: true })) == 0u8
+    assert w.text == "hello big " && w.caret == 10u64
+    w.anchor = 0u64
+    w.caret = 0u64
+    assert out_tag(keyp(mut w, .Delete, ui.Mods { opt: true })) == 0u8
+    assert w.text == " big " && w.caret == 0u64
+}
+
+test "arrows, home, end, command and option movements" {
+    let e = Editor.new("foo bar\nbaz")
+    e.anchor = 0u64
+    e.caret = 0u64
+    let none = ui.Mods {}
+    let opt = ui.Mods { opt: true }
+    let cmd = ui.Mods { cmd: true }
+    assert out_tag(keyp(mut e, .Right, none)) == 0u8
+    assert e.caret == 1u64
+    assert out_tag(keyp(mut e, .Right, opt)) == 0u8
+    assert e.caret == 3u64
+    assert out_tag(keyp(mut e, .Right, opt)) == 0u8
+    assert e.caret == 7u64
+    assert out_tag(keyp(mut e, .Left, opt)) == 0u8
+    assert e.caret == 4u64
+    assert out_tag(keyp(mut e, .Left, opt)) == 0u8
+    assert e.caret == 0u64
+    assert out_tag(keyp(mut e, .Home, none)) == 0u8
+    assert e.caret == 0u64
+    assert out_tag(keyp(mut e, .End, none)) == 0u8
+    assert e.caret == 7u64
+    e.caret = 2u64
+    assert out_tag(keyp(mut e, .End, cmd)) == 0u8
+    assert e.caret == 7u64
+    assert out_tag(keyp(mut e, .Down, none)) == 0u8
+    assert e.caret == 11u64
+    assert out_tag(keyp(mut e, .Home, none)) == 0u8
+    assert e.caret == 8u64
+    assert out_tag(keyp(mut e, .End, cmd)) == 0u8
+    assert e.caret == 11u64
+    assert out_tag(keyp(mut e, .Left, cmd)) == 0u8
+    assert e.caret == 8u64
+    assert out_tag(keyp(mut e, .Up, cmd)) == 0u8
+    assert e.caret == 0u64
+    assert out_tag(keyp(mut e, .Down, cmd)) == 0u8
+    assert e.caret == 11u64
+    assert out_tag(keyp(mut e, .Up, cmd)) == 0u8
+    assert e.caret == 0u64
+}
+
+test "shift extends selection for movement keys and plain arrows collapse" {
+    let e = Editor.new("foo bar\nbaz")
+    e.anchor = 0u64
+    e.caret = 0u64
+    let shift = ui.Mods { shift: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    let opt_shift = ui.Mods { opt: true, shift: true }
+    let cmd = ui.Mods { cmd: true }
+    let none = ui.Mods {}
+    assert out_tag(keyp(mut e, .Right, shift)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 1u64
+    assert out_tag(keyp(mut e, .Right, opt_shift)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 3u64
+    assert out_tag(keyp(mut e, .End, shift)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 7u64
+    assert out_tag(keyp(mut e, .Down, shift)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 11u64
+    assert out_tag(keyp(mut e, .Left, shift)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 10u64
+    assert out_tag(keyp(mut e, .Left, opt_shift)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 8u64
+    assert out_tag(keyp(mut e, .Home, shift)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 8u64
+    assert out_tag(keyp(mut e, .Down, cmd_shift)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 11u64
+    assert out_tag(keyp(mut e, .Up, cmd_shift)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 0u64
+    assert out_tag(keyp(mut e, .Down, cmd_shift)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 11u64
+    assert out_tag(keyp(mut e, .Left, none)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 0u64
+    assert out_tag(keyp(mut e, .Right, none)) == 0u8
+    assert e.anchor == 1u64 && e.caret == 1u64
+    assert out_tag(keyp(mut e, .End, shift)) == 0u8
+    assert e.anchor == 1u64 && e.caret == 7u64
+    assert out_tag(keyp(mut e, .Right, none)) == 0u8
+    assert e.anchor == 7u64 && e.caret == 7u64
+    assert out_tag(keyp(mut e, .Home, cmd)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 0u64
+}
+
+test "clipboard chords, select all, submit and undo redo" {
+    let e = Editor.new("hello world")
+    e.anchor = 0u64
+    e.caret = 5u64
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    let copy_out = keyp(mut e, .Char { ch: 'c' }, cmd)
+    assert out_tag(copy_out) == 1u8 && copy_of(copy_out) == "hello"
+    assert e.text == "hello world" && e.anchor == 0u64 && e.caret == 5u64
+    assert out_tag(keyp(mut e, .Char { ch: 'a' }, cmd)) == 0u8
+    assert e.anchor == 0u64 && e.caret == 11u64
+    assert out_tag(keyp(mut e, .Char { ch: 'v' }, cmd)) == 2u8
+    assert e.text == "hello world"
+    let cut_out = keyp(mut e, .Char { ch: 'x' }, cmd)
+    assert out_tag(cut_out) == 1u8 && copy_of(cut_out) == "hello world"
+    assert e.text == "" && e.anchor == 0u64 && e.caret == 0u64
+    assert out_tag(keyp(mut e, .Char { ch: 'z' }, cmd)) == 0u8
+    assert e.text == "hello world"
+    assert out_tag(keyp(mut e, .Char { ch: 'z' }, cmd_shift)) == 0u8
+    assert e.text == ""
+    assert out_tag(keyp(mut e, .Char { ch: 'v' }, cmd)) == 2u8
+    assert out_tag(keyp(mut e, .Char { ch: 'c' }, cmd)) == 0u8
+    assert out_tag(keyp(mut e, .Char { ch: 'x' }, cmd)) == 0u8
+    assert e.text == ""
+    e.caret = 0u64
+    e.anchor = 0u64
+    let submit = keyp(mut e, .Enter, cmd)
+    assert out_tag(submit) == 3u8 && e.text == ""
+}
+
+test "undo groups typing, splits on newline and movement, caps at 200 entries" {
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    let none = ui.Mods {}
+    let e = Editor.new("")
+    assert out_tag(typ(mut e, "a")) == 0u8
+    assert out_tag(typ(mut e, "b")) == 0u8
+    assert out_tag(keyp(mut e, .Space, none)) == 0u8
+    assert out_tag(typ(mut e, "c")) == 0u8
+    assert e.text == "ab c" && e.caret == 4u64
+    assert out_tag(keyp(mut e, .Char { ch: 'z' }, cmd)) == 0u8
+    assert e.text == "" && e.caret == 0u64
+    assert out_tag(keyp(mut e, .Char { ch: 'z' }, cmd)) == 0u8
+    assert e.text == ""
+    assert out_tag(keyp(mut e, .Char { ch: 'z' }, cmd_shift)) == 0u8
+    assert e.text == "ab c" && e.caret == 4u64
+
+    let e2 = Editor.new("")
+    assert out_tag(typ(mut e2, "ab")) == 0u8
+    assert out_tag(keyp(mut e2, .Enter, none)) == 0u8
+    assert out_tag(typ(mut e2, "cd")) == 0u8
+    assert e2.text == "ab\ncd"
+    assert out_tag(keyp(mut e2, .Char { ch: 'z' }, cmd)) == 0u8
+    assert e2.text == "ab\n" && e2.caret == 3u64
+    assert out_tag(keyp(mut e2, .Char { ch: 'z' }, cmd)) == 0u8
+    assert e2.text == "ab" && e2.caret == 2u64
+    assert out_tag(keyp(mut e2, .Char { ch: 'z' }, cmd)) == 0u8
+    assert e2.text == "" && e2.caret == 0u64
+
+    let e3 = Editor.new("")
+    assert out_tag(typ(mut e3, "ab")) == 0u8
+    assert out_tag(keyp(mut e3, .Left, none)) == 0u8
+    assert out_tag(typ(mut e3, "X")) == 0u8
+    assert e3.text == "aXb" && e3.caret == 2u64
+    assert out_tag(keyp(mut e3, .Char { ch: 'z' }, cmd)) == 0u8
+    assert e3.text == "ab" && e3.caret == 1u64
+    assert out_tag(typ(mut e3, "Y")) == 0u8
+    assert e3.text == "aYb"
+    assert out_tag(keyp(mut e3, .Char { ch: 'z' }, cmd_shift)) == 0u8
+    assert e3.text == "aYb"
+
+    let e4 = Editor.new("")
+    for _i in 0..205u64 { Editor.insert(mut e4, "x") }
+    assert e4.text.len() == 205u64
+    for _i in 0..205u64 { assert out_tag(keyp(mut e4, .Char { ch: 'z' }, cmd)) == 0u8 }
+    assert e4.text.len() == 5u64
+    assert out_tag(keyp(mut e4, .Char { ch: 'z' }, cmd_shift)) == 0u8
+    assert e4.text.len() == 6u64
+}
+
+test "UTF-8 scalars step and delete whole with byte-accurate carets" {
+    let e = Editor.new("café😀x")
+    assert e.text.len() == 10u64
+    e.anchor = 0u64
+    e.caret = 0u64
+    let none = ui.Mods {}
+    assert out_tag(keyp(mut e, .Right, none)) == 0u8
+    assert e.caret == 1u64
+    assert out_tag(keyp(mut e, .Right, none)) == 0u8
+    assert e.caret == 2u64
+    assert out_tag(keyp(mut e, .Right, none)) == 0u8
+    assert e.caret == 3u64
+    assert out_tag(keyp(mut e, .Right, none)) == 0u8
+    assert e.caret == 5u64
+    assert out_tag(keyp(mut e, .Right, none)) == 0u8
+    assert e.caret == 9u64
+    assert out_tag(keyp(mut e, .Right, none)) == 0u8
+    assert e.caret == 10u64
+    assert out_tag(keyp(mut e, .Backspace, none)) == 0u8
+    assert e.text == "café😀" && e.caret == 9u64
+    assert out_tag(keyp(mut e, .Backspace, none)) == 0u8
+    assert e.text == "café" && e.caret == 5u64
+    e.anchor = 3u64
+    e.caret = 3u64
+    assert out_tag(keyp(mut e, .Delete, none)) == 0u8
+    assert e.text == "caf" && e.caret == 3u64
+    assert out_tag(keyp(mut e, .Backspace, none)) == 0u8
+    assert e.text == "ca" && e.caret == 2u64
+
+    let u = Editor.new("")
+    assert out_tag(typ(mut u, "é")) == 0u8
+    assert u.text == "é" && u.caret == 2u64 && u.anchor == 2u64
+    assert out_tag(typ(mut u, "😀")) == 0u8
+    assert u.text == "é😀"
+    assert u.text.len() == 6u64 && u.caret == 6u64
+    assert out_tag(keyp(mut u, .Backspace, none)) == 0u8
+    assert u.text == "é" && u.caret == 2u64
+    assert out_tag(typ(mut u, "élan")) == 0u8
+    assert u.text == "éélan" && u.caret == 7u64
+    let opt = ui.Mods { opt: true }
+    assert out_tag(keyp(mut u, .Left, opt)) == 0u8
+    assert u.anchor == 0u64 && u.caret == 0u64
+    assert out_tag(keyp(mut u, .Delete, opt)) == 0u8
+    assert u.text == "" && u.caret == 0u64
+    assert out_tag(keyp(mut u, .Char { ch: 'z' }, ui.Mods { cmd: true })) == 0u8
+    assert u.text == "éélan"
+    assert out_tag(keyp(mut u, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })) == 0u8
+    assert u.text == "" && u.caret == 0u64
+}
+
+test "click, shift click, drag and double click selection" {
+    let e = Editor.new("hello world\nsecond")
+    assert out_tag(click_at(mut e, x_at(2), y_line(0), 1u32, false)) == 0u8
+    assert e.anchor == 2u64 && e.caret == 2u64
+    assert out_tag(click_at(mut e, x_at(7), y_line(0), 1u32, true)) == 0u8
+    assert e.anchor == 2u64 && e.caret == 7u64
+    assert out_tag(Editor.update(mut e, EditorMsg.Release)) == 0u8
+    assert out_tag(drag_to(mut e, x_at(9), y_line(1))) == 0u8
+    assert e.anchor == 2u64 && e.caret == 7u64
+
+    assert out_tag(click_at(mut e, x_at(5), y_line(0), 1u32, false)) == 0u8
+    assert e.anchor == 5u64 && e.caret == 5u64
+    assert out_tag(drag_to(mut e, x_at(4), y_line(0))) == 0u8
+    assert e.anchor == 5u64 && e.caret == 4u64 && e.text[4u64..5u64] == "o"
+    assert out_tag(click_at(mut e, x_at(5), y_line(0), 1u32, false)) == 0u8
+    assert out_tag(drag_to(mut e, x_at(3), y_line(1))) == 0u8
+    assert e.anchor == 5u64 && e.caret == 15u64
+    assert e.text[5u64..15u64] == " world\nsec"
+    assert out_tag(Editor.update(mut e, EditorMsg.Release)) == 0u8
+    assert out_tag(drag_to(mut e, x_at(0), y_line(0))) == 0u8
+    assert e.anchor == 5u64 && e.caret == 15u64
+
+    let d = Editor.new("hello world")
+    assert out_tag(click_at(mut d, x_at(8), y_line(0), 1u32, false)) == 0u8
+    assert d.anchor == 8u64 && d.caret == 8u64
+    assert out_tag(click_at(mut d, x_at(8), y_line(0), 2u32, false)) == 0u8
+    assert d.anchor == 6u64 && d.caret == 11u64
+    assert d.text[6u64..11u64] == "world"
+
+    let c = Editor.new("ab\ncd")
+    assert out_tag(click_at(mut c, 1000.0, 1000.0, 1u32, false)) == 0u8
+    assert c.anchor == 5u64 && c.caret == 5u64
+    assert out_tag(click_at(mut c, -20.0, -20.0, 1u32, false)) == 0u8
+    assert c.anchor == 0u64 && c.caret == 0u64
+    assert out_tag(click_at(mut c, x_at(3), y_line(0), 2u32, false)) == 0u8
+    assert c.anchor == 0u64 && c.caret == 2u64
+}
+
+test "wheel scrolls and clamps, and the caret stays in view" {
+    let many = ""
+    for i in 0..40u64 {
+        if i > 0u64 { many.push("\n") }
+        many.push("line ${i}")
+    }
+    let e = Editor.new(many)
+    e.anchor = 0u64
+    e.caret = 0u64
+    assert out_tag(Editor.update(mut e, EditorMsg.Wheel { dx: 0.0, dy: LINE_H * 5.0, geom: g() })) == 0u8
+    assert e.scroll_y == LINE_H * 5.0 && e.scroll_x == 0.0
+    assert out_tag(Editor.update(mut e, EditorMsg.Wheel { dx: 0.0, dy: 5000.0, geom: g() })) == 0u8
+    let max_y = PAD_Y * 2.0 + 40.0 * LINE_H - 200.0
+    assert e.scroll_y == max_y
+    assert out_tag(Editor.update(mut e, EditorMsg.Wheel { dx: 0.0, dy: -5000.0, geom: g() })) == 0u8
+    assert e.scroll_y == 0.0
+    let narrow = EditorGeom { cell_w: 7.0, width: 80.0, height: 200.0 }
+    assert out_tag(Editor.update(mut e, EditorMsg.Wheel { dx: 35.0, dy: 0.0, geom: narrow })) == 0u8
+    assert e.scroll_x == 33.0
+    assert out_tag(Editor.update(mut e, EditorMsg.Wheel { dx: -100.0, dy: 0.0, geom: narrow })) == 0u8
+    assert e.scroll_x == 0.0
+
+    let v = Editor.new(many)
+    v.anchor = 0u64
+    v.caret = 0u64
+    let cmd = ui.Mods { cmd: true }
+    assert out_tag(keyp(mut v, .Down, cmd)) == 0u8
+    assert v.caret == many.len()
+    let top = PAD_Y + 39.0 * LINE_H - v.scroll_y
+    assert top >= 0.0 && top + LINE_H <= 200.0
+    assert v.scroll_y == 696.0
+    assert out_tag(keyp(mut v, .Up, cmd)) == 0u8
+    assert v.caret == 0u64 && v.scroll_y == 0.0
+
+    let h = Editor.new("")
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let hg = EditorGeom { cell_w: 7.0, width: 120.0, height: 200.0 }
+    assert out_tag(send_text(mut h, long, hg)) == 0u8
+    assert h.caret == 40u64 && h.scroll_x == 224.0
+    assert TEXT_X + 40.0 * 7.0 - h.scroll_x <= 120.0 - PAD_X
+    assert out_tag(keyp(mut h, .Home, ui.Mods {})) == 0u8
+    assert h.scroll_x == 0.0
+
+    let f = Editor.new("unchanged")
+    assert out_tag(Editor.update(mut f, EditorMsg.Focus { focused: true })) == 0u8
+    assert out_tag(Editor.update(mut f, EditorMsg.Focus { focused: false })) == 0u8
+    assert f.text == "unchanged"
+}
+
+test "vertical movement keeps the goal column across shorter lines" {
+    let e = Editor.new("abcdef\nxy\nabcdef")
+    e.anchor = 6u64
+    e.caret = 6u64
+    let none = ui.Mods {}
+    assert out_tag(keyp(mut e, .Down, none)) == 0u8
+    assert e.caret == 9u64
+    assert out_tag(keyp(mut e, .Down, none)) == 0u8
+    assert e.caret == 16u64
+    assert out_tag(keyp(mut e, .Up, none)) == 0u8
+    assert e.caret == 9u64
+    assert out_tag(keyp(mut e, .Up, none)) == 0u8
+    assert e.caret == 6u64
+    e.anchor = 6u64
+    e.caret = 6u64
+    assert out_tag(keyp(mut e, .Down, ui.Mods { shift: true })) == 0u8
+    assert e.anchor == 6u64 && e.caret == 9u64
+}
+
+// ---- Headless Scene test ----------------------------------------------------
+
+enum TMsg { Ed { msg: EditorMsg } }
+
+struct TApp { ed: Editor }
+
+priv fn t_draw(s: TApp, mut v: ui.View<TMsg>) {
+    editor_view(mut v, "sql", s.ed, 180.0, |m| -> TMsg { TMsg.Ed { msg: m.clone() } })
+}
+
+priv fn t_on(mut s: TApp, move msg: TMsg, move cmds: ui.Cmds<TMsg>) -> ui.Cmds<TMsg> {
+    match msg {
+        TMsg.Ed { msg: inner } => { let _ = Editor.update(mut s.ed, move inner) }
+    }
+    cmds
+}
+
+test "editor_view headless types, moves with arrows, clicks and drags" {
+    let app = TApp { ed: Editor.new("") }
+    let w = ui.Scene.open<TMsg>(64u64, 360.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, t_draw)
+    let id = ui.key("sql")
+    let .Some(box) = w.rect_of(id) else { assert false; return }
+    assert box.w == 360.0 && box.h == 200.0
+    let .Some(node0) = w.a11y.node(id) else { assert false; return }
+    assert node0.role is .TextField && node0.label_len == 10u32 && node0.value_len == 0u32
+
+    let ly = box.y + PAD_Y + LINE_H * 0.5
+    w.input_with(mut app, ui.Input.Down { x: box.x + 300.0, y: ly }, t_draw, t_on)
+    w.input_with(mut app, ui.Input.Up { x: box.x + 300.0, y: ly }, t_draw, t_on)
+    assert w.eph.focus == id
+
+    w.input_with(mut app, ui.Input.Commit { text: "select" }, t_draw, t_on)
+    w.input_with(mut app, ui.Input.Key { key: .Space }, t_draw, t_on)
+    w.input_with(mut app, ui.Input.Commit { text: "1" }, t_draw, t_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, t_draw)
+    assert app.ed.text == "select 1" && app.ed.caret == 8u64
+    let .Some(node1) = w.a11y.node(id) else { assert false; return }
+    assert node1.role is .TextField && node1.value_len == 8u32
+
+    w.input_with(mut app, ui.Input.Key { key: .Left }, t_draw, t_on)
+    w.input_with(mut app, ui.Input.Key { key: .Left }, t_draw, t_on)
+    assert app.ed.caret == 6u64 && app.ed.anchor == 6u64
+
+    let cell = 7.8 * (16.0 / 13.0)
+    let cx = box.x + TEXT_X
+    let x2 = cx + 2.0 * cell + 1.0
+    w.input_with(mut app, ui.Input.Down { x: x2, y: ly }, t_draw, t_on)
+    w.input_with(mut app, ui.Input.Up { x: x2, y: ly }, t_draw, t_on)
+    assert app.ed.caret == 2u64 && app.ed.anchor == 2u64
+
+    let x1 = cx + 1.0 * cell + 1.0
+    let x6 = cx + 6.0 * cell + 1.0
+    w.input_with(mut app, ui.Input.Down { x: x1, y: ly }, t_draw, t_on)
+    assert app.ed.anchor == 1u64 && app.ed.caret == 1u64
+    w.input_with(mut app, ui.Input.Move { x: x6, y: ly }, t_draw, t_on)
+    assert app.ed.anchor == 1u64 && app.ed.caret == 6u64
+    w.input_with(mut app, ui.Input.Up { x: x6, y: ly }, t_draw, t_on)
+    assert app.ed.anchor == 1u64 && app.ed.caret == 6u64
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, t_draw)
+    assert w.eph.focus == id
+    let .Some(node2) = w.a11y.node(id) else { assert false; return }
+    assert node2.role is .TextField && node2.value_len == 8u32
+}
